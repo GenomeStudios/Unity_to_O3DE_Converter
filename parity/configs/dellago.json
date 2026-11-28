@@ -1,0 +1,12 @@
+{
+    "name": "dellago",
+    "project": "dellago.u2oproj.json",
+    "level": "Bench_Parity_DelLago",
+    "work": "Parity_DelLago",
+    "seed": 1234,
+    "tolerance": {
+        "position_mm": 1.0,
+        "rotation_deg": 0.1,
+        "geometry_mm": 1.0
+    }
+}

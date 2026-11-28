@@ -427,8 +427,9 @@ def test_the_instances_overrides_land_on_the_models_object():
 
 def test_a_component_added_to_the_instance_attaches_to_the_object():
     game_objects, _ = _parse(lambda guid: DOOR_MODEL)
+    # The collider is told which component it is, and that it is switched on.
     assert game_objects["6791355114786436604"].colliders == [
-        {"type": "BoxCollider", "size": {"x": 1, "y": 2, "z": 0.1}}]
+        {"type": "BoxCollider", "size": {"x": 1, "y": 2, "z": 0.1}, "file_id": "7947683326461300037", "off": False}]
 
 
 def test_without_a_model_lookup_the_instance_stays_what_it_was():

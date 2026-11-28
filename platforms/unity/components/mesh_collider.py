@@ -15,7 +15,9 @@ Resolution order for the .pxmesh asset hint:
 from typing import Callable, Dict, List
 
 from .base import ComponentProcessor, ProcessingContext
-from .box_collider import _resolve_target, _apply_collision_config, object_scale, scale_component
+from .box_collider import (
+    _resolve_target, _apply_collision_config, colliders_to_write, note_emitted, object_scale, scale_component,
+)
 
 
 class MeshColliderProcessor(ComponentProcessor):
@@ -65,7 +67,7 @@ class MeshColliderProcessor(ComponentProcessor):
     # -------------------------------------------------------------------------
 
     def emit(self, go, entity: Dict, ctx: ProcessingContext) -> List[str]:
-        my_colliders = [c for c in go.colliders if c['type'] == 'MeshCollider']
+        my_colliders = colliders_to_write(go, 'MeshCollider')
         if not my_colliders:
             return []
 
@@ -82,6 +84,7 @@ class MeshColliderProcessor(ComponentProcessor):
                     target_comps['EditorNonUniformScaleComponent'] = scale_component(scale, ctx)
 
             _write_mesh_collider(target_comps, collider, go, ctx)
+            note_emitted(collider, entity, child_id, ['EditorMeshColliderComponent'])
             ctx.log(
                 f"  [Physics] ✓ MeshCollider [{global_idx}] → "
                 f"{'main entity' if global_idx == 0 else 'child entity'}"

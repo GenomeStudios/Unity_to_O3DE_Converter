@@ -15,6 +15,7 @@ down before anything is written:
     inherits, for the writer of its scale.
 """
 
+import math
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -147,6 +148,67 @@ def test_a_skew_is_reported_once_per_object():
     warnings = []
     carry_scales_down(objects, warnings.append)
     assert len(warnings) == 1 and "'Board'" in warnings[0] and "skews" in warnings[0]
+
+
+def _unity_place(objects, name: str):
+    """Where Unity puts an object in the frame of the tree's root: every
+    object above it turned, scaled and moved in turn, skew and all."""
+    by_name = {go.name: go for go in objects.values()}
+    point = [0.0, 0.0, 0.0]
+    go = by_name[name]
+    while go.parent_id is not None:
+        turn = matrix3.quat_to_matrix(go.transform.rotation)
+        scaled = [value * factor for value, factor in zip(point, go.transform.scale)]
+        point = [moved + at for moved, at in zip(matrix3.mat_vec(turn, scaled), go.transform.position)]
+        go = objects[go.parent_id]
+    return [value * factor for value, factor in zip(point, go.transform.scale)]
+
+
+def _entity_place(objects, name: str):
+    """Where the engine puts an object's entity in the frame of the root's:
+    an entity passes down its rotation, and its scale only when that is one
+    number for all axes."""
+    by_name = {go.name: go for go in objects.values()}
+    point = [0.0, 0.0, 0.0]
+    go = by_name[name]
+    while go.parent_id is not None:
+        parent = objects[go.parent_id]
+        point = [moved + at for moved, at in zip(point, go.transform.position)]
+        if parent.parent_id is not None:
+            scale = parent.transform.scale
+            passed = scale[0] if max(scale) - min(scale) < 1e-4 and abs(scale[0] - 1.0) > 1e-4 else 1.0
+            point = [passed * value for value in matrix3.mat_vec(matrix3.quat_to_matrix(parent.transform.rotation), point)]
+        go = parent
+    return point
+
+
+def test_the_place_of_what_stands_in_a_skewed_frame_is_exact():
+    """From the lobby of the Del Lago Layover project: a floor inside a
+    block stretched (78.5, 27.9, 0.27), un-scaled by a scale that undoes the
+    block's but for a thousandth and turned a hair about the upright. What
+    stands on it, fifty metres out, was a centimetre off: the hair of a turn
+    between two scales three hundred to one apart is a skew of a
+    five-thousandth."""
+    hair = 7e-7
+    objects = _tree(Frame=(78.48781, 27.86926, 0.2675), Board=(0.01273, 0.03588, 3.73834))
+    objects["3"].transform = Transform((0.2, 1.4, -211.6), (0.0, math.sin(hair / 2), 0.0, math.cos(hair / 2)),
+                                       objects["3"].transform.scale)
+    objects["4"].transform = Transform((9.41, -50.47, -57.061), (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0))
+    wanted = _unity_place(objects, "Nail")
+    carry_scales_down(objects)
+    got = _entity_place(objects, "Nail")
+    assert max(abs(a - b) for a, b in zip(wanted, got)) < 1e-6, (wanted, got)
+
+
+def test_a_scale_that_is_one_but_for_a_hair_still_moves_what_is_below_it():
+    """(1.00005, 1, 1) is written as no scale at all; forty metres out
+    along it that is two millimetres, which the place of what hangs there
+    takes."""
+    objects = _tree(Frame=(1.00005, 1.0, 1.0))
+    objects["3"].transform = Transform((40.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0))
+    carry_scales_down(objects)
+    assert _close(objects["3"].transform.position, (40.002, 0.0, 0.0))
+    assert objects["3"].transform.scale == (1.0, 1.0, 1.0)
 
 
 def test_a_placed_prefab_below_gets_its_place_scaled_and_is_told_what_it_inherits():

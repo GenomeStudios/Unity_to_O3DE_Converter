@@ -33,9 +33,14 @@ from platforms.unity.components import load_component_processors, build_dispatch
 from platforms.unity.components.base import ProcessingContext
 from integrated_asset_processor import CoverageTracker
 from platforms.unity.prefab import (
-    add_model_instance, component_ranks, in_unity_order, lost_root, root_override_target, targets_root,
+    add_model_instance, component_ranks, in_unity_order, lost_root, parse_component, root_override_target,
+    targets_root, transform_document,
 )
 from platforms.unity.types import Transform, GameObject
+from platforms.unity.unconverted import (
+    STRIPPED_PLACEMENT, STRIPPED_SOURCE, added_onto_placements, component_of, note_unconverted,
+    placement_note_patches, stripped_objects, tag_of,
+)
 from targets.o3de.prefab_writer import UNIFORM_SCALE
 
 
@@ -49,8 +54,6 @@ from targets.o3de.prefab_writer import UNIFORM_SCALE
 # m_CorrespondingSourceObject and m_PrefabInstance since Unity 2018.3,
 # m_PrefabParentObject and m_PrefabInternal before.
 STRIPPED_TRANSFORM = re.compile(r'--- !u!4 &(\d+) stripped\nTransform:\n(.*?)(?=--- !u!|\Z)', re.DOTALL)
-STRIPPED_SOURCE = re.compile(r'm_(?:CorrespondingSourceObject|PrefabParentObject): \{fileID: (\d+)')
-STRIPPED_PLACEMENT = re.compile(r'm_(?:PrefabInstance|PrefabInternal): \{fileID: (\d+)')
 
 
 def stripped_transforms(scene_text: str) -> Dict[str, Tuple[str, str]]:
@@ -229,6 +232,12 @@ class UnitySceneConverter:
         self.component_rank: Dict[str, int] = {}
         # The scene's stripped transforms (`stripped_transforms`).
         self.stripped_transforms: Dict[str, Tuple[str, str]] = {}
+        # The components no processor takes (anchor -> {type, data}), for the
+        # notes (`platforms.unity.unconverted`); and what the scene adds onto
+        # objects of placed prefabs: {placement file id: {the object's file id
+        # in the placed prefab: its lines}}.
+        self.unconverted_data: Dict[str, Dict] = {}
+        self.added_onto_placements: Dict[str, Dict[str, List[str]]] = {}
 
         # The scene's RenderSettings block: its ambient light (see
         # `platforms.unity.scene_lighting`). None until a scene is parsed.
@@ -259,6 +268,8 @@ class UnitySceneConverter:
         self.prefab_instances.clear()
         self.components_data.clear()
         self.component_rank.clear()
+        self.unconverted_data.clear()
+        self.added_onto_placements.clear()
         self.render_settings = None
         
         with open(scene_path, 'r', encoding='utf-8') as f:
@@ -289,8 +300,8 @@ class UnitySceneConverter:
                 if not doc:
                     continue
                 
-                if 'Transform' in doc:
-                    self._parse_transform(doc['Transform'], anchor, prefab_instance_guids)
+                if transform_document(doc) is not None:
+                    self._parse_transform(transform_document(doc), anchor, prefab_instance_guids)
                 elif 'GameObject' in doc:
                     self.component_rank.update(component_ranks(doc['GameObject']))
                     self._parse_game_object(doc['GameObject'], anchor, prefab_instance_guids)
@@ -326,12 +337,15 @@ class UnitySceneConverter:
                     if not handled:
                         for top_key in doc:
                             self.coverage.record_component(top_key, None)
+                        if component_of(doc) is not None:
+                            self.unconverted_data[anchor] = component_of(doc)
             
             except yaml.YAMLError:
                 continue
         
         self._build_hierarchy()
         self._dispatch_component_processors()
+        self._note_unconverted(stripped_objects(content))
         self._resolve_prefab_references()
         self._process_prefab_instances()
         self._hang_below_placements()
@@ -446,6 +460,8 @@ class UnitySceneConverter:
                 prefab_name=name if is_prefab else None
             )
         self.game_objects[file_id].is_active = str(go_data.get('m_IsActive', 1)) != '0'
+        if tag_of(go_data):
+            self.game_objects[file_id].component_data['tag'] = tag_of(go_data)
 
     def _parse_prefab_instance(self, prefab_data: Dict, anchor: str = "") -> None:
         """
@@ -581,7 +597,17 @@ class UnitySceneConverter:
             go.component_ids[comp_type] = str(comp_id)
             processor = self.component_dispatch.get(comp_type)
             if processor:
-                processor.parse(comp_type, comp_data, go, self.log)
+                parse_component(processor, comp_type, str(comp_id), comp_data, go, self.log)
+
+    def _note_unconverted(self, stripped: Dict[str, Tuple[str, str]]) -> None:
+        """Note on the scene's objects what they carry that no processor
+        takes, and keep what the scene adds onto objects of placed prefabs
+        for those placements' patches (``added_onto_placements``).
+        ``stripped`` is ``stripped_objects`` of the scene."""
+        elsewhere = note_unconverted(
+            self.game_objects, in_unity_order(self.unconverted_data, self.component_rank),
+            getattr(self.asset_processor, "script_names", None), self.transform_to_gameobject)
+        self.added_onto_placements = added_onto_placements(elsewhere, stripped)
 
     def _resolve_prefab_references(self) -> None:
         """Find existing O3DE prefabs for Unity prefab instances"""
@@ -659,6 +685,12 @@ class UnitySceneConverter:
             else:
                 self.missing_prefabs.add(name)
                 self.coverage.record_missing_prefab(instance['guid'])
+                # It is written as an empty entity in its place, with what
+                # hangs below it; its note says what stood there.
+                asset_db = getattr(self.asset_processor, "asset_db", None)
+                source = asset_db.resolve_guid(instance['guid']) if asset_db is not None else None
+                go.component_data.setdefault("unconverted", []).append(
+                    f"a placement of '{source.name if source else instance['guid']}', which is not converted")
     
     # -------------------------------------------------------------------------
     # WHAT A SCENE ADDS BELOW A PLACED PREFAB
@@ -696,23 +728,48 @@ class UnitySceneConverter:
         """Write what the scene hangs below an object of this placed prefab.
 
         Each is the level's own entity (or placement) and names its parent
-        inside the placement by path, ``Instance_[n]/Entity_[m]``: the engine
-        reads an entity reference relative to the prefab that holds it
+        inside the placement by path, ``Instance_[n]/Entity_[m]`` - with
+        more instances in between when the parent is an object of a prefab
+        nested in the placed one: the engine reads an entity reference
+        relative to the prefab that holds it
         (``InstanceEntityIdMapper::MapJsonToId``). An object whose parent
-        has no entity in the converted prefab hangs under the prefab's root."""
+        has no entity in the converted prefab hangs under the prefab's root.
+
+        What hangs under an object that does not start active does not
+        either, with everything below it."""
+        from targets.o3de.active_state import active_switches, states, structure_of, switched
+        from targets.o3de.placement_scale import entity_of_transform
+
         sidecar = self._load_entity_map_sidecar(self.prefab_references[placement.file_id]) or {}
+        started = states(switched(structure_of(sidecar), active_switches(placement.prefab_modifications))[0])
         for child_id in placement.children_ids:
             child = all_game_objects.get(child_id)
             if child is None or "parent_in_placement" not in child.component_data:
                 continue
-            owner = (sidecar.get("transform_owners") or {}).get(str(child.component_data["parent_in_placement"]))
-            alias = (sidecar.get("entity_aliases") or {}).get(owner)
-            if not alias:
+            alias = entity_of_transform(sidecar, str(child.component_data["parent_in_placement"]),
+                                        self._entity_map_by_guid)
+            if alias:
+                *instances, entity = alias.split("/")
+                state_path = "".join(f"Instances/{instance}/" for instance in instances) + f"Entities/{entity}"
+                if not started.get(state_path, True):
+                    self._switch_off_with_all_below(child, all_game_objects)
+            else:
                 alias = sidecar.get("root_entity") or "ContainerEntity"
                 self.coverage.warn(f"'{child.name}' hangs below an object of '{placement.name}' that has no "
                                    f"entity of its own; it is put under the prefab's root.")
             self._create_entity_recursive(child, all_game_objects, entities_dict, instances_dict,
                                           entity_id_map, output_base, f"{instance_id}/{alias}")
+
+    def _switch_off_with_all_below(self, go: GameObject, all_game_objects: Dict) -> None:
+        """Count an object of the scene, and everything below it, among the
+        ones that do not start active."""
+        pending = [go]
+        while pending:
+            current = pending.pop()
+            if current.file_id in self._inactive_ids:
+                continue
+            self._inactive_ids.add(current.file_id)
+            pending += [all_game_objects[child] for child in current.children_ids if child in all_game_objects]
 
     def convert_to_o3de_coordinates(self, unity_transform: Transform) -> Tuple[Transform, bool]:
         """Delegate to the canonical O3DE-target coordinate converter."""
@@ -943,7 +1000,7 @@ class UnitySceneConverter:
         Same tiered scheme as Stage 1's nested-instance emitter:
           Tier 1  Transform — translate, rotate, scale on the ContainerEntity
           Tier 2  m_IsActive — the object and everything below it switched
-                  off or on (`prefab_writer.active_state_patches`)
+                  off or on (`targets.o3de.active_state`)
           Tier 3  m_Materials.Array.data[N] — the slot's entry added on the
                   entity of the renderer the override targets
                   (`prefab_writer.material_override_patches`). Label key =
@@ -984,7 +1041,8 @@ class UnitySceneConverter:
 
         # Scale: what the placement sets, on the instance's root entity.
         from targets.o3de.prefab_writer import instance_scale_patches
-        patches += instance_scale_patches(go, sidecar, self._generate_component_id(), self.coverage.warn)
+        patches += instance_scale_patches(go, sidecar, self._generate_component_id(), self.coverage.warn,
+                                          self._entity_map_by_guid)
 
         # ---- Tier 2 + 3: walk modifications by propertyPath ----
         entity_aliases       = (sidecar or {}).get("entity_aliases", {})
@@ -996,14 +1054,18 @@ class UnitySceneConverter:
                 f"non-transform overrides on scene instance '{go.name}' cannot be targeted."
             )
 
-        # An instance below a switched-off object of the scene: all of it off.
-        if go.file_id in self._inactive_ids:
-            from targets.o3de.prefab_writer import active_state_patches
-            patches += active_state_patches("", False, sidecar)
+        # Which of the instance's entities start active: what the placement
+        # switches itself, and all of it off below a switched-off object of
+        # the scene. That reaches the prefabs nested in it as well.
+        from targets.o3de.active_state import active_switches, state_patches
+        state, switched_objects = state_patches(sidecar, active_switches(go.prefab_modifications),
+                                                go.file_id not in self._inactive_ids)
+        patches += state
 
         # Transform overrides on objects inside the instance.
         from targets.o3de.prefab_writer import (
-            child_transform_patches, light_override_patches, mesh_override_patches, overrides_a_light)
+            child_transform_patches, light_override_patches, mesh_override_patches, not_carried_reason,
+            overrides_a_light, overrides_a_rigidbody, removed_component_patches, rigidbody_override_patches)
         patches += child_transform_patches(go.prefab_modifications, sidecar, go.name, self.coverage.warn)
 
         # Overrides of the lights inside the instance.
@@ -1014,6 +1076,9 @@ class UnitySceneConverter:
                                          getattr(self.asset_processor, "model_hint_for", None),
                                          go.name, self.coverage)
 
+        # Values of the rigid bodies inside the instance.
+        patches += rigidbody_override_patches(go.prefab_modifications, sidecar, self.coverage)
+
         material_overrides: Dict[str, Dict[int, str]] = {}
 
         for mod in go.prefab_modifications:
@@ -1023,7 +1088,12 @@ class UnitySceneConverter:
             target    = mod.get('target') or {}
             target_id = str(target.get('fileID', ''))
 
-            if overrides_a_light(mod, sidecar) or prop_path == 'm_Mesh':
+            if (overrides_a_light(mod, sidecar) or prop_path in ('m_Mesh', 'm_Enabled')
+                    or overrides_a_rigidbody(mod, sidecar)):
+                continue
+            if not_carried_reason(prop_path):
+                self.coverage.record_modification(prop_path, handled=False, example_value=value,
+                                                  not_carried=not_carried_reason(prop_path))
                 continue
 
             if prop_path == 'm_Name' or prop_path.startswith(
@@ -1033,10 +1103,8 @@ class UnitySceneConverter:
                 continue
 
             if prop_path == 'm_IsActive':
-                from targets.o3de.prefab_writer import active_state_patches
-                state_patches = active_state_patches(target_id, str(value) != '0', sidecar)
-                patches.extend(state_patches)
-                self.coverage.record_modification(prop_path, handled=bool(state_patches), example_value=value)
+                self.coverage.record_modification(prop_path, handled=target_id in switched_objects,
+                                                  example_value=value)
                 continue
 
             m = re.match(r'^m_Materials\.Array\.data\[(\d+)\]$', prop_path)
@@ -1064,16 +1132,18 @@ class UnitySceneConverter:
             material_overrides, sidecar, lambda guid: self._material_hint(asset_index, guid),
             go.name, self.coverage)
 
+        # What the scene adds onto the placement's objects and the converter
+        # has no counterpart for: a note on each such object's entity.
+        added = self.added_onto_placements.get(str(go.component_data.get('unity_prefab_instance_file_id', '')))
+        if added:
+            patches += placement_note_patches(added, sidecar, self._generate_component_id)
+
+        # What the placement takes away: last, so nothing above patches what is gone.
+        patches += removed_component_patches(go, sidecar, self.coverage)
+
         # Sibling-field accounting.
         for _ in go.prefab_added_components:    self.coverage.record_added_component()
-        for _ in go.prefab_removed_components:  self.coverage.record_removed_component()
         for _ in go.prefab_added_gameobjects:   self.coverage.record_added_gameobject()
-        if (go.prefab_added_components or go.prefab_removed_components
-                or go.prefab_added_gameobjects):
-            self.coverage.warn(
-                f"Scene instance '{go.name}' has added/removed components or "
-                f"added GameObjects that are not yet propagated to O3DE patches."
-            )
 
         return {
             "Source":  source_path,
@@ -1098,6 +1168,11 @@ class UnitySceneConverter:
         prefabs of one name in different folders have different maps."""
         return (self._entity_maps_by_path.get(prefab_key(prefab_path))
                 or self._entity_maps_by_stem.get(prefab_path.stem))
+
+    def _entity_map_by_guid(self, guid: str) -> Optional[Dict]:
+        """The entity map of the converted prefab with this Unity guid."""
+        converted = self.prefab_db.find_prefab_by_guid(guid) if guid else None
+        return self._load_entity_map_sidecar(converted) if converted else None
 
     def _get_asset_index(self, hint_path: Path) -> Dict:
         """Return the project's asset index (materials / meshes / prefabs

@@ -11,7 +11,8 @@ from typing import Callable, Dict, List
 
 from .base import ComponentProcessor, ProcessingContext
 from .box_collider import (
-    _apply_collision_config, _resolve_target, needs_own_entity, own_entity_placement,
+    _apply_collision_config, _resolve_target, colliders_to_write, needs_own_entity, note_emitted,
+    own_entity_placement,
 )
 
 
@@ -67,7 +68,7 @@ class CapsuleColliderProcessor(ComponentProcessor):
     # -------------------------------------------------------------------------
 
     def emit(self, go, entity: Dict, ctx: ProcessingContext) -> List[str]:
-        my_colliders = [c for c in go.colliders if c['type'] == 'CapsuleCollider']
+        my_colliders = colliders_to_write(go, 'CapsuleCollider')
         if not my_colliders:
             return []
 
@@ -81,6 +82,7 @@ class CapsuleColliderProcessor(ComponentProcessor):
             target_comps, child_id = _resolve_target(global_idx, go, entity, ctx, own_entity)
             if child_id:
                 child_ids.append(child_id)
+            note_emitted(collider, entity, child_id, ['EditorCapsuleShapeComponent', 'EditorShapeColliderComponent'])
             if own_entity:
                 transform_data, collider = own_entity_placement(collider, go.transform.scale, stretched)
                 target_comps['TransformComponent']['Transform Data'] = transform_data

@@ -424,14 +424,26 @@ namespace ParityProbe
         const float localScale = local.GetUniformScale();
         const float worldScale = world.GetUniformScale();
 
+        // The notes the converter leaves on an entity about what it could not
+        // convert are Comment components, and a Unity tag is a Tag component
+        // (both LmbrCentral's, known here by their type ids). Counted, so the
+        // harness sees the engine took them for what they are.
+        const size_t notes = entity->FindComponents(AZ::Uuid("{5181117D-CD69-4C05-8804-C1FBE5F0C00F}")).size();
+        const size_t tags = entity->FindComponents(AZ::Uuid("{5272B56C-6CCC-4118-8539-D881F463ACD1}")).size();
+
+        // Whether the entity starts active in the game ("Start active" in the
+        // Inspector). An object Unity has switched off, and everything below
+        // it, is converted to entities that do not.
         dump.m_records += AZStd::string::format(
-            "%s\n{\"id\":\"%llu\",\"name\":%s,\"parent\":\"%llu\",\"prefab\":%s,"
+            "%s\n{\"id\":\"%llu\",\"name\":%s,\"parent\":\"%llu\",\"startsActive\":%s,"
+            "\"notes\":%zu,\"tags\":%zu,\"prefab\":%s,"
             "\"world\":%s,\"worldScale\":%.9g,"
             "\"local\":{\"translation\":%s,\"rotation\":%s,\"scale\":%.9g},"
             "\"nonUniformScale\":%s,\"transform2World\":%s,\"mesh\":%s,\"colliders\":%s}",
             dump.m_entities == 0 ? "" : ",",
             static_cast<unsigned long long>(static_cast<AZ::u64>(entityId)), Quoted(entity->GetName()).c_str(),
-            static_cast<unsigned long long>(static_cast<AZ::u64>(parentId)), PrefabJson(entityId).c_str(),
+            static_cast<unsigned long long>(static_cast<AZ::u64>(parentId)),
+            entity->IsRuntimeActiveByDefault() ? "true" : "false", notes, tags, PrefabJson(entityId).c_str(),
             MatrixJson(AZ::Matrix3x4::CreateFromTransform(world)).c_str(), static_cast<double>(worldScale),
             VectorJson(local.GetTranslation()).c_str(), QuaternionJson(local.GetRotation()).c_str(),
             static_cast<double>(localScale),

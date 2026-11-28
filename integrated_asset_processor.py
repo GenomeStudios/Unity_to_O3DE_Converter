@@ -75,6 +75,7 @@ class CoverageTracker:
         # Other prefab-instance override categories.
         self.added_components: int = 0
         self.removed_components: int = 0
+        self.removed_components_carried: int = 0
         self.added_gameobjects: int = 0
 
         # Missing-asset reports, deduped.
@@ -116,7 +117,11 @@ class CoverageTracker:
         return re.sub(r'\[\d+\]', '[*]', prop_path or '')
 
     def record_modification(self, prop_path: str, handled: bool,
-                            example_value: Any = None) -> None:
+                            example_value: Any = None, not_carried: str = "") -> None:
+        """Count one override. ``not_carried`` gives the reason an override
+        has nothing to be carried into (it is Unity's own bookkeeping, or a
+        setting of a system the converter does not convert): such a path is
+        listed with its reason, not among the unhandled ones."""
         key    = self._normalize_property_path(prop_path)
         bucket = self.prefab_overrides.setdefault(
             key, {"seen": 0, "handled": 0, "examples": []}
@@ -124,14 +129,18 @@ class CoverageTracker:
         bucket["seen"] += 1
         if handled:
             bucket["handled"] += 1
+        if not_carried:
+            bucket["not_carried"] = not_carried
         if example_value is not None and len(bucket["examples"]) < 3:
             bucket["examples"].append(str(example_value)[:80])
 
     def record_added_component(self) -> None:
         self.added_components += 1
 
-    def record_removed_component(self) -> None:
+    def record_removed_component(self, carried: bool = False) -> None:
         self.removed_components += 1
+        if carried:
+            self.removed_components_carried += 1
 
     def record_added_gameobject(self) -> None:
         self.added_gameobjects += 1
@@ -175,7 +184,8 @@ class CoverageTracker:
             t for t, info in self.components.items() if not info["handled"]
         )
         unhandled_overrides = sorted(
-            p for p, info in self.prefab_overrides.items() if info["handled"] == 0
+            p for p, info in self.prefab_overrides.items()
+            if info["handled"] == 0 and not info.get("not_carried")
         )
         return {
             "components": dict(sorted(self.components.items())),
@@ -184,6 +194,7 @@ class CoverageTracker:
             "unhandled_override_paths":  unhandled_overrides,
             "prefab_added_components":   self.added_components,
             "prefab_removed_components": self.removed_components,
+            "prefab_removed_components_carried": self.removed_components_carried,
             "prefab_added_gameobjects":  self.added_gameobjects,
             "missing_assets": {
                 "textures":  sorted(self.missing_textures),
@@ -206,6 +217,7 @@ class CoverageTracker:
 # code change. The original class body lived in this file at this line;
 # behaviour is unchanged.
 from platforms.unity.asset_database import AssetDatabase  # noqa: E402
+from platforms.unity.unconverted import ScriptNames  # noqa: E402
 
 # Phase A.4: shader-name resolution moved to platforms.unity.shader. The
 # IntegratedAssetProcessor class keeps `_resolve_shader_name` as a thin
@@ -857,6 +869,9 @@ class IntegratedAssetProcessor:
         }
 
         self.asset_db = AssetDatabase(unity_assets_root)
+        # A script's class name by its guid, for the notes on the objects that
+        # carried one (`platforms.unity.unconverted`). Shared with Stage 2.
+        self.script_names = ScriptNames(self.asset_db.resolve_guid, Path(unity_assets_root))
         # Bind the worker-owned AssetDatabase into the active platform so
         # the platform's parse methods reuse this GUID index instead of
         # building a fresh one. Worker and platform share state until the
@@ -1790,6 +1805,7 @@ class IntegratedAssetProcessor:
             component_dispatch=self.component_dispatch,
             strip_lods=self._strip_lods,
             model_objects=self.model_objects_for,
+            script_name=self.script_names,
         )
 
     # -------------------------------------------------------------------------

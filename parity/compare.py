@@ -72,6 +72,10 @@ def prefab_frame(root_matrix: np.ndarray) -> np.ndarray:
     placement = np.identity(4)
     placement[:3, :3] = rotation
     placement[:3, 3] = root_matrix[:3, 3]
+    # A root scaled to nothing along an axis has no rotation to read off
+    # its matrix: its content is measured where the root stands, unturned.
+    if abs(np.linalg.det(placement[:3, :3])) < 1e-9:
+        placement[:3, :3] = np.identity(3)
     return np.linalg.inv(placement)
 
 

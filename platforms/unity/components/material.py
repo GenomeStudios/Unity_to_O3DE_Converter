@@ -145,6 +145,7 @@ class MaterialComponentProcessor(ComponentProcessor):
                     'Configuration': configuration
                 }
             }
+            go.component_data.setdefault('mesh_components', []).append('EditorMaterialComponent')
             ctx.log(
                 f"  [Material] ✓ EditorMaterialComponent — "
                 f"{mapped} slot(s) mapped, {skipped} skipped, "

@@ -26,6 +26,14 @@ A scale by axis is two things, and they are carried apart:
     position, rotation and scale can hold: the object gets the right place
     and the right size along each of its own axes, without the skew, and is
     reported.
+
+The *place* of an object is exact in every case. Beside the scale it hands
+down, each object hands down its frame: what Unity's transform of it does
+that its entity does not pass on (``_frame_below``). An object's place is
+its own position put through the frame above it. That holds through a skew
+as well: a floor un-scaled inside a stretched block by a scale that undoes
+the block's but for a ten-thousandth, or turned a hair inside it, puts what
+stands on it centimetres off over fifty metres if only the scale is carried.
 """
 
 from __future__ import annotations
@@ -57,39 +65,77 @@ def carry_scales_down(game_objects: Dict, warn: Optional[Callable[[str], None]] 
     the writer of its scale (``prefab_writer.instance_scale_patches``)."""
     changed = 0
     roots = [go for go in game_objects.values() if not go.parent_id or go.parent_id not in game_objects]
-    pending = [(go, ONE) for go in roots]
+    pending = [(go, ONE, matrix3.IDENTITY) for go in roots]
     visited = set()
     while pending:
-        go, inherited = pending.pop()
+        go, inherited, frame = pending.pop()
         if go.file_id in visited:                       # a hierarchy that loops is not followed
             continue
         visited.add(go.file_id)
+        unity_own = go.transform                        # as Unity stores it, before the carry
 
-        if not _is_one(inherited):
-            rotation, factors, skewed = handed_down(go.transform.rotation, inherited)
-            position = tuple(value * factor for value, factor in zip(go.transform.position, inherited))
-            if go.is_prefab_instance:
-                # A placed prefab's scale is written from its overrides and
-                # its prefab's own scale; what it inherits goes with it.
-                go.component_data["inherited_scale"] = factors
-                scale = go.transform.scale
-            else:
-                scale = tuple(own * factor for own, factor in zip(go.transform.scale, factors))
-            if skewed and warn:
-                warn(f"'{go.name}' is turned inside a frame scaled {_text(inherited)}: that skews it, "
-                     f"which O3DE cannot hold. It keeps its place and its size along its own axes.")
+        scaled, moved = not _is_one(inherited), not matrix3.is_identity(frame)
+        if scaled or moved:
+            position = tuple(matrix3.mat_vec(frame, go.transform.position))
+            rotation, scale = go.transform.rotation, go.transform.scale
+            if scaled:
+                rotation, factors, skewed = handed_down(go.transform.rotation, inherited)
+                if go.is_prefab_instance:
+                    # A placed prefab's scale is written from its overrides and
+                    # its prefab's own scale; what it inherits goes with it.
+                    go.component_data["inherited_scale"] = factors
+                else:
+                    scale = tuple(own * factor for own, factor in zip(go.transform.scale, factors))
+                if skewed and warn:
+                    warn(f"'{go.name}' is turned inside a frame scaled {_text(inherited)}: that skews it, "
+                         f"which O3DE cannot hold. It keeps its place and its size along its own axes.")
+            # Its own transform is kept: a placement of this prefab with a
+            # scale of its own carries that scale down from it anew
+            # (`targets.o3de.placement_scale`).
+            go.component_data.setdefault("own_transform", go.transform)
             go.transform = Transform(position, rotation, scale)
             changed += 1
 
         # What this object hands on: its whole scale when that differs by
         # axis (the engine passes none of it down), nothing when it is one
-        # scale for all axes (the engine passes that down itself).
+        # scale for all axes (the engine passes that down itself). And its
+        # frame, for the places of what is below. What hangs below a placed
+        # prefab hangs under an object inside it, which is not known here.
         own = go.transform.scale if not go.is_prefab_instance else ONE
         hands_on = ONE if _is_uniform(own) else tuple(own)
+        below = (matrix3.IDENTITY if go.is_prefab_instance
+                 else _frame_below(frame, unity_own, go.transform.rotation, _passed_down(own)))
         for child_id in go.children_ids:
             if child_id in game_objects:
-                pending.append((game_objects[child_id], hands_on))
+                pending.append((game_objects[child_id], hands_on, below))
     return changed
+
+
+def _frame_below(frame, unity_own: Transform, entity_rotation, passed_down: float) -> list:
+    """The frame an object hands to what is below it: what Unity's
+    transform of the object does, less what its entity passes on.
+
+    Unity puts a child at ``F R S p``: the frame the object got from above,
+    its own rotation and its own scale, on the child's position. The
+    object's entity passes on its rotation and one scale for all axes,
+    ``R' u``. What is left for the child's position to take is
+    ``(R' u)^-1 F R S``. Where nothing is skewed that is the scale handed
+    on; with a skew it is more, and the place of the child is right all the
+    same."""
+    turn = matrix3.quat_to_matrix(unity_own.rotation)
+    scaled = [[turn[row][column] * unity_own.scale[column] for column in range(3)] for row in range(3)]
+    unity = matrix3.mat_mul(frame, scaled)
+    left = matrix3.mat_mul(matrix3.transpose(matrix3.quat_to_matrix(entity_rotation)), unity)
+    return [[value / passed_down for value in row] for row in left]
+
+
+def _passed_down(scale) -> float:
+    """The one scale for all axes an entity written with ``scale`` passes
+    on to what is below it: its scale when that is one number other than
+    one, else one (a scale by axis sits in a component and is passed to
+    nothing)."""
+    uniform = abs(scale[0] - scale[1]) < SAME and abs(scale[1] - scale[2]) < SAME
+    return scale[0] if uniform and abs(scale[0] - 1.0) > SAME else 1.0
 
 
 # =============================================================================

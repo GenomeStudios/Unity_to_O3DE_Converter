@@ -44,6 +44,9 @@ import yaml
 from platforms.unity.model_import import instance_object_id
 from platforms.unity.scale_carry import carry_scales_down
 from platforms.unity.types import GameObject, Transform
+from platforms.unity.unconverted import (
+    added_onto_placements, component_of, note_unconverted, stripped_objects, tag_of,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +81,10 @@ class UnityParseContext:
                                 an instance of a model becomes plain objects
                                 (see ``add_model_instance``); without it such
                                 an instance stays an empty object.
+      ``script_name``        — given a script's guid, its class name, for
+                                the note an object carries about what was
+                                not converted (``unconverted.ScriptNames``).
+                                Without it a script goes by its guid.
 
     The dataclass is immutable per-call — every parser invocation gets
     its own context bundle. The worker constructs one each time it
@@ -89,6 +96,7 @@ class UnityParseContext:
     strip_lods:         bool = True
     lod_keep_level:     int = 0
     model_objects:      Optional[Callable[[str], Optional[list]]] = None
+    script_name:        Optional[Callable[[str], str]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +126,8 @@ def parse_unity_prefab(ctx: UnityParseContext,
     lod_groups: Dict[str, List[List[str]]] = {}
     # {component file id: its place in its object's m_Component list}.
     component_rank: Dict[str, int] = {}
+    # The components no processor takes, for the note their object carries.
+    unconverted_data: Dict[str, Dict] = {}
 
     with open(prefab_path, 'r', encoding='utf-8') as f:
         content = f.read()
@@ -133,8 +143,8 @@ def parse_unity_prefab(ctx: UnityParseContext,
             if not doc:
                 continue
 
-            if 'Transform' in doc:
-                parse_transform(ctx, doc['Transform'], anchor,
+            if transform_document(doc) is not None:
+                parse_transform(ctx, transform_document(doc), anchor,
                                 game_objects, transform_to_gameobject)
             elif 'GameObject' in doc:
                 component_rank.update(component_ranks(doc['GameObject']))
@@ -177,6 +187,8 @@ def parse_unity_prefab(ctx: UnityParseContext,
                 if not handled:
                     for top_key in doc:
                         ctx.coverage.record_component(top_key, None)
+                    if component_of(doc) is not None:
+                        unconverted_data[anchor] = component_of(doc)
 
         except yaml.YAMLError:
             continue
@@ -184,6 +196,15 @@ def parse_unity_prefab(ctx: UnityParseContext,
     # Build hierarchy and assign components, each object's in Unity's order.
     build_hierarchy(ctx, game_objects, transform_to_gameobject,
                     in_unity_order(components_data, component_rank))
+
+    # What no processor took, noted on the object that carried it. What the
+    # prefab adds onto an object of a prefab it places (a variant's scripts
+    # on its base) goes with that placement, for its patches.
+    elsewhere = note_unconverted(game_objects, in_unity_order(unconverted_data, component_rank),
+                                 ctx.script_name, transform_to_gameobject)
+    for placement, added in added_onto_placements(elsewhere, stripped_objects(content)).items():
+        if placement in game_objects:
+            game_objects[placement].component_data["added_unconverted"] = added
 
     # Collapse Unity LODGroups so only the kept level survives into emission.
     if ctx.strip_lods and lod_groups:
@@ -195,6 +216,51 @@ def parse_unity_prefab(ctx: UnityParseContext,
     carry_scales_down(game_objects, getattr(ctx.coverage, "warn", None))
 
     return game_objects, transform_to_gameobject
+
+
+# ---------------------------------------------------------------------------
+# One component
+# ---------------------------------------------------------------------------
+
+COLLIDER_TYPES = ('BoxCollider', 'SphereCollider', 'CapsuleCollider', 'MeshCollider')
+
+
+def is_switched_off(comp_data: Dict) -> bool:
+    """Whether a component is switched off in its file (``m_Enabled: 0``).
+    A component without the switch (a transform, a mesh filter, a rigid
+    body) is never off."""
+    return str(comp_data.get('m_Enabled', 1)) == '0'
+
+
+def parse_component(processor, comp_type: str, comp_id: str, comp_data: Dict, go: GameObject,
+                    log: Callable[[str], None]) -> None:
+    """Hand one component to its processor.
+
+    A component that is switched off shows and does nothing in Unity, and
+    O3DE has no such switch on a mesh or a collider: it is not written.
+      - a collider is still parsed, so that it keeps its place among the
+        object's colliders (which the entities of the others are numbered
+        by), and is marked ``off``;
+      - a mesh renderer is still parsed, and the object marked
+        ``renderer_off``: it shows no model;
+      - anything else (a light) is left out here.
+    The object's note says so (``platforms.unity.unconverted``): a script
+    that switches the component on at some point has to be ported with it.
+    Every collider parsed is told which component it is (``file_id``), for a
+    placement that removes it or switches it off."""
+    off = is_switched_off(comp_data)
+    if off:
+        log(f"    [Hierarchy] {comp_type} on '{go.name}' is switched off: not written")
+        go.component_data.setdefault('unconverted', []).append(f"{comp_type}, switched off: not written")
+        if comp_type not in COLLIDER_TYPES and comp_type != 'MeshRenderer':
+            return
+    known = len(go.colliders)
+    processor.parse(comp_type, comp_data, go, log)
+    for collider in go.colliders[known:]:
+        collider['file_id'] = comp_id
+        collider['off'] = off
+    if off and comp_type == 'MeshRenderer':
+        go.component_data['renderer_off'] = True
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +297,27 @@ def in_unity_order(components_data: Dict, ranks: Dict[str, int]) -> Dict:
 # ---------------------------------------------------------------------------
 # Per-document parsers
 # ---------------------------------------------------------------------------
+
+def transform_document(doc: Dict) -> Optional[Dict]:
+    """A document's transform: a ``Transform``, or the ``RectTransform``
+    the objects of a user interface have in its place; None for any other
+    document.
+
+    Both name their object, its parent and its children the same way, and
+    that is what keeps an interface's objects in their hierarchy. Where a
+    rect transform puts its object on the screen is the layout's doing and
+    is not converted: Unity saves no scale for an object its canvas drives
+    (it is written as zero), and such an object gets a scale of one."""
+    if isinstance(doc.get('Transform'), dict):
+        return doc['Transform']
+    rect = doc.get('RectTransform')
+    if not isinstance(rect, dict):
+        return None
+    scale = rect.get('m_LocalScale') or {}
+    if any(float(scale.get(axis, 1) or 0) == 0 for axis in ('x', 'y', 'z')):
+        rect = dict(rect, m_LocalScale={'x': 1, 'y': 1, 'z': 1})
+    return rect
+
 
 def parse_transform(ctx: UnityParseContext,
                     transform_data: Dict, anchor: str,
@@ -321,6 +408,8 @@ def parse_game_object(ctx: UnityParseContext,
             transform=Transform(),
         )
     game_objects[file_id].is_active = str(go_data.get('m_IsActive', 1)) != '0'
+    if tag_of(go_data):
+        game_objects[file_id].component_data['tag'] = tag_of(go_data)
 
 
 def parse_prefab_instance_in_prefab(ctx: UnityParseContext,
@@ -689,7 +778,7 @@ def build_hierarchy(ctx: UnityParseContext,
         processor = ctx.component_dispatch.get(comp_type)
         if processor:
             ctx.log(f"  [Hierarchy] Parsing {comp_type} on '{go.name}'")
-            processor.parse(comp_type, comp_data, go, ctx.log)
+            parse_component(processor, comp_type, str(_comp_id), comp_data, go, ctx.log)
         else:
             ctx.log(f"  [Hierarchy] ⚠ No processor for component type '{comp_type}' — skipped")
 

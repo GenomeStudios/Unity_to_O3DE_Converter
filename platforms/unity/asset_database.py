@@ -109,6 +109,55 @@ def live_properties(saved_properties: Dict, facts: ShaderFacts) -> Dict:
             'm_Colors':  declared(saved_properties.get('m_Colors'))}
 
 
+# =============================================================================
+# A MATERIAL SAVED BY UNITY 5
+# Later versions save a material's properties as lists of ``{name: value}``.
+# Unity 5 wrote one ``data`` entry per property, each a ``first`` holding the
+# name and a ``second`` holding the value - the same key over and over, of
+# which a plain YAML reader keeps the last. Such a material is still in many
+# a project (a tool's blob shadow, in the Del Lago port) and is read as is.
+# =============================================================================
+
+class _KeepsRepeatedKeys(yaml.SafeLoader):
+    """A YAML reader for which a key that repeats in one mapping holds the
+    list of its values."""
+
+
+def _mapping_with_repeated_keys(loader, node) -> Dict:
+    loader.flatten_mapping(node)
+    mapping: Dict = {}
+    repeated = set()
+    for key, value in loader.construct_pairs(node, deep=True):
+        if key not in mapping:
+            mapping[key] = value
+        elif key in repeated:
+            mapping[key].append(value)
+        else:
+            mapping[key] = [mapping[key], value]
+            repeated.add(key)
+    return mapping
+
+
+_KeepsRepeatedKeys.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping_with_repeated_keys)
+
+
+def saved_properties_as_lists(material: Dict) -> Dict:
+    """Turn a material's saved properties from Unity 5's form into the lists
+    later versions write, in place. A material in the later form is left as
+    it is. Returns the material."""
+    saved = material.get('m_SavedProperties')
+    if not isinstance(saved, dict):
+        return material
+    for kind in ('m_TexEnvs', 'm_Floats', 'm_Colors'):
+        entries = saved.get(kind)
+        if not isinstance(entries, dict) or 'data' not in entries:
+            continue
+        data = entries['data'] if isinstance(entries['data'], list) else [entries['data']]
+        saved[kind] = [{str((entry.get('first') or {}).get('name', '')): entry.get('second')}
+                       for entry in data if isinstance(entry, dict) and isinstance(entry.get('first'), dict)]
+    return material
+
+
 def first_declared(facts: ShaderFacts, names, values: Dict):
     """The value of the first of ``names`` the shader declares and the
     material stores; None when there is none."""
@@ -203,11 +252,11 @@ class AssetDatabase:
                 for _anchor, doc_content in matches:
                     clean_content = re.sub(r'!u!\d+', '', doc_content)
                     try:
-                        doc = yaml.safe_load(clean_content)
+                        doc = yaml.load(clean_content, Loader=_KeepsRepeatedKeys)
                     except yaml.YAMLError:
                         continue
-                    if doc and 'Material' in doc:
-                        raw_material = doc['Material']
+                    if doc and isinstance(doc.get('Material'), dict):
+                        raw_material = saved_properties_as_lists(doc['Material'])
                         self.material_yaml_cache[str(material_path)] = raw_material
                         break
             except Exception as e:
@@ -217,7 +266,13 @@ class AssetDatabase:
         if raw_material is None:
             return None
 
-        extracted = self._extract_material_data(raw_material, profile=profile, shader_facts=shader_facts)
+        # One material this cannot read is one material lost, not the prefab
+        # or the scene that shows it.
+        try:
+            extracted = self._extract_material_data(raw_material, profile=profile, shader_facts=shader_facts)
+        except Exception as e:
+            print(f"Error reading material {material_path}: {e}")
+            return None
         self.material_cache[cache_key] = extracted
         return extracted
 

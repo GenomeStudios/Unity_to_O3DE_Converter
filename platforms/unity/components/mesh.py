@@ -65,6 +65,11 @@ class MeshComponentProcessor(ComponentProcessor):
     def emit(self, go, entity: Dict, ctx: ProcessingContext) -> List[str]:
         if not go.mesh_guid:
             return []
+        if go.component_data.get('renderer_off'):
+            # Its renderer is switched off: Unity shows nothing, and a mesh
+            # component has no such switch.
+            ctx.log(f"  [Mesh] '{go.name}' has its renderer switched off: no model written")
+            return []
 
         mesh_path = ctx.mesh_mapping.get(go.file_id)
         if not mesh_path:
@@ -85,6 +90,7 @@ class MeshComponentProcessor(ComponentProcessor):
                 }
             }
         }
+        go.component_data['mesh_components'] = ['AZ::Render::EditorMeshComponent']
         ctx.log(f"  [Mesh] ✓ EditorMeshComponent → {mesh_path}")
         ctx.stats["Mesh components"] = ctx.stats.get("Mesh components", 0) + 1
         return []

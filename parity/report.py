@@ -44,7 +44,9 @@ import numpy as np
 import compare as cmp
 import level_bake
 import views
+from platforms.unity.components import build_dispatch_table, load_component_processors
 from platforms.unity.model_import import instance_object_id
+from platforms.unity.unconverted import ADDED_NOTE, SILENT
 from records import (O3deRecord, Trace, box_corners, file_name_of, latest_truth, matrix_from_rows,
                      matrix_from_trs, transform_points)
 
@@ -53,6 +55,7 @@ SCALE_TOLERANCE = 1e-3          # relative
 MATCHED_SHARE = 0.97            # share of a mesh's vertices that must find their partner
 LOST = ("fail", "uncooked", "unmatched")   # verdicts that are a loss against a pass
 CONVEX_SLACK = 5.0              # a cooked hull is an approximation: this many times the tolerance
+FLOAT_STEPS = 4                 # a position may be this many steps of a 32-bit float off
 
 
 # =============================================================================
@@ -210,8 +213,12 @@ def placement_verdict(cycle: Cycle, fit: dict, expected: np.ndarray, quantum_mm:
 def transform_element(cycle: Cycle, expected: np.ndarray, actual: np.ndarray, traced: dict) -> dict:
     delta = cmp.transform_delta(expected, actual)
     tolerance = cycle.tolerance
+    # The engine holds a position in 32-bit floats. Far from the origin one
+    # step of those is more than the tolerance (2.4 mm at 20 km, where a
+    # sky's sun stands): a position is not held to less than a few steps.
+    reach_mm = float(np.max(np.abs(expected[:3, 3]))) * 1000.0
     wrong = []
-    if delta["position_mm"] > tolerance["position_mm"]:
+    if delta["position_mm"] > max(tolerance["position_mm"], FLOAT_STEPS * reach_mm * 2.0 ** -23):
         wrong.append("position")
     if delta["rotation_deg"] > tolerance["rotation_deg"]:
         wrong.append(f"rotation {delta['rotation_class']}")
@@ -467,6 +474,15 @@ def collider_elements(cycle: Cycle, item: dict, entity: dict, traced: dict,
     elements = []
     for index, collider in enumerate(item["colliders"]):
         element = {"kind": "collider", "collider": collider["type"], "index": index}
+        if not collider.get("enabled", True):
+            # Switched off in Unity: nothing collides, and nothing must here.
+            if len(shapes[index]) == 0:
+                elements.append({**element, "status": "pass", "expected": "none: the collider is switched off"})
+            else:
+                elements.append({**element, "status": "fail",
+                                 "residual": "Unity's collider is switched off; O3DE holds a shape",
+                                 "signature": "collider: a shape though switched off in Unity"})
+            continue
         geometry = unity_collider_geometry(cycle, collider, frame_unity)
         if geometry is None:
             elements.append({**element, "status": "unmeasured"})
@@ -634,8 +650,11 @@ def compare_prefab(cycle: Cycle, entry: dict) -> dict:
         record["elements"].append(transform_element(
             cycle, cmp.unity_matrix_to_o3de(frame_unity), own_transform(frame_o3de, traced), traced))
         if item["hasMesh"] and item["hasRenderer"] and shows_a_mesh(cycle, item):
-            record["elements"].append(mesh_element(cycle, item, entity, traced, frame_unity, frame_o3de))
-            record["elements"].append(material_element(item, traced))
+            if item.get("rendererEnabled", True):
+                record["elements"].append(mesh_element(cycle, item, entity, traced, frame_unity, frame_o3de))
+                record["elements"].append(material_element(item, traced))
+            else:
+                record["elements"].append(hidden_mesh_element(item, entity))
         if item["colliders"]:
             record["elements"] += collider_elements(cycle, item, entity, traced, frame_unity, container_inverse)
 
@@ -643,6 +662,16 @@ def compare_prefab(cycle: Cycle, entry: dict) -> dict:
     result["status"] = next((status for status in STATUS_ORDER if status in statuses), "pass")
     result["counts"] = {status: statuses.count(status) for status in STATUS_ORDER if status in statuses}
     return result
+
+
+def hidden_mesh_element(item: dict, entity: dict) -> dict:
+    """An object whose renderer Unity has switched off shows nothing: its
+    entity must hold no model."""
+    element = {"kind": "mesh", "mesh": item["mesh"]["name"], "expected": "none: the renderer is switched off"}
+    if entity.get("mesh") is None:
+        return {**element, "status": "pass"}
+    return {**element, "status": "fail", "residual": "Unity's renderer is switched off; O3DE shows the model",
+            "signature": "mesh: shown though its renderer is off in Unity"}
 
 
 def shows_a_mesh(cycle: Cycle, item: dict) -> bool:
@@ -682,6 +711,18 @@ def compare_scene(cycle: Cycle, entry: dict) -> Optional[dict]:
     own_aliases = {entity["go_file_id"]: entity["entity_id"] for entity in traced["entities"]}
     own_traces = {entity["go_file_id"]: entity for entity in traced["entities"]}
 
+    # What each placement holds, on both sides (see placement_shows).
+    unity_placements: Dict[str, List[dict]] = defaultdict(list)
+    for item in objects:
+        unity_placements[item["identity"][0]["instanceFileId"]].append(item)
+    o3de_placements: Dict[str, List[dict]] = defaultdict(list)
+    placed_entities: Dict[Tuple[str, str], dict] = {}        # (placement path, alias) -> entity
+    for entity in record.entities:
+        parts = entity["prefab"]["instancePath"].split("/")
+        if len(parts) > 1:
+            o3de_placements[parts[1]].append(entity)
+            placed_entities[("/".join(parts[1:]), entity["prefab"]["alias"])] = entity
+
     rows = []
     for item in objects:
         link = item["identity"][0]
@@ -691,6 +732,8 @@ def compare_scene(cycle: Cycle, entry: dict) -> Optional[dict]:
             if entity is None:
                 row.update({"status": "unmatched", "signature": "scene: object not in the level",
                             "residual": "the converter made no entity for it"})
+            elif in_user_interface(item):
+                row.update({"status": "unmeasured", "residual": USER_INTERFACE})
             else:
                 expected = cmp.unity_matrix_to_o3de(matrix_from_rows(item["matrix"]))
                 measured = own_transform(entity_matrix(entity), own_traces.get(link["fileId"]))
@@ -732,6 +775,8 @@ def compare_scene(cycle: Cycle, entry: dict) -> Optional[dict]:
             row.update({"status": "unmatched", "signature": "scene: instance not in the level",
                         "residual": "the converter placed no instance for it" if alias is None
                                     else "its instance is not in the level"})
+        elif in_user_interface(item):
+            row.update({"status": "unmeasured", "residual": USER_INTERFACE})
         else:
             expected = cmp.unity_matrix_to_o3de(matrix_from_rows(item["matrix"]))
             # Measured at the placed prefab's own root, which carries a
@@ -745,16 +790,293 @@ def compare_scene(cycle: Cycle, entry: dict) -> Optional[dict]:
             if element["status"] == "fail":
                 row["signature"] = element["signature"].replace("transform:", "scene:")
                 row["residual"] = element["residual"]
+            # In place: does it show and collide with what Unity's does?
+            row["shows"] = placement_shows(cycle, unity_placements[link["instanceFileId"]],
+                                           o3de_placements.get(alias.split("/")[0], []))
+            differs = [what for what, (unity, o3de) in row["shows"].items() if unity is not None and unity != o3de]
+            if differs and row["status"] == "pass":
+                row.update({"status": "fail", "signature": f"scene: {' and '.join(differs)} differ [scene instance]",
+                            "residual": "; ".join(f"{what}: Unity {row['shows'][what][0]}, O3DE {row['shows'][what][1]}"
+                                                  for what in differs)})
+            # And does every object inside it stand where Unity's does?
+            row["inside"] = objects_inside(cycle, unity_placements[link["instanceFileId"]], alias.split("/")[0],
+                                           placed_entities)
+            if row["inside"]["off"] and row["status"] == "pass":
+                row.update({"status": "fail", "signature": "scene: objects inside not in place [scene instance]",
+                            "residual": f"{row['inside']['off']} of {row['inside']['objects']} object(s) inside; "
+                                        f"the worst: {row['inside']['worst']}"})
         rows.append(row)
 
     lighting = lighting_row(cycle, entry, folder)
     if lighting is not None:
         rows.append(lighting)
 
+    entity_of = entities_of_objects(cycle, objects, aliases, own, own_aliases, placed_entities)
+    rows += structure_rows(objects, record, entity_of)
+    rows.append(notes_row(cycle, objects, entity_of, record))
+
     statuses = [row["status"] for row in rows]
     return {"name": name, "level_probe": record.done,
             "counts": {status: statuses.count(status) for status in STATUS_ORDER if status in statuses},
             "instances": rows}
+
+
+def entities_of_objects(cycle: Cycle, objects: List[dict], aliases: Dict[str, str], own: Dict[str, dict],
+                        own_aliases: Dict[str, str],
+                        placed_entities: Dict[Tuple[str, str], dict]) -> Dict[int, dict]:
+    """``{a Unity object's index: its entity}`` for every object of a scene
+    that has one - the scene's own, the placements, and what is inside
+    them."""
+    entity_of: Dict[int, dict] = {}
+    for item in objects:
+        link = item["identity"][0]
+        if not link["instanceFileId"]:
+            entity = own.get(own_aliases.get(link["fileId"], ""))
+        elif link["instanceFileId"] in aliases:
+            entity, _ = _entity_in_placement(cycle, aliases[link["instanceFileId"]].split("/")[0], item,
+                                             placed_entities)
+        else:
+            # An object of a model file placed straight in the scene.
+            try:
+                entity = own.get(own_aliases.get(instance_object_id(link["instanceFileId"], link["fileId"]), ""))
+            except ValueError:
+                entity = None
+        if entity is not None:
+            entity_of[item["index"]] = entity
+    return entity_of
+
+
+USER_INTERFACE = "an object of a user interface: where its layout puts it is not converted"
+
+
+def in_user_interface(item: dict) -> bool:
+    """Whether a Unity object is laid out by a user interface (it has a rect
+    transform in place of a transform). Unity works out where such an object
+    stands from its anchors and the size of its canvas, or of the screen.
+    The converter keeps the object, its parent and its state, not that."""
+    return "RectTransform" in item.get("components", [])
+
+
+def structure_rows(objects: List[dict], record, entity_of: Dict[int, dict]) -> List[dict]:
+    """Two rows about a scene as a whole, over every object that has an
+    entity (``entities_of_objects``):
+
+      - the hierarchy: each object's entity hangs under the entity of the
+        object Unity has it under. (An entity that only places a prefab,
+        its container, is passed over: Unity has no such object.)
+      - the active state: each entity starts active exactly when its object
+        is active in Unity, itself and everything above it. A parent that
+        is switched off takes all below it along.
+
+    This is what a port of a level's gameplay stands on: which pieces
+    belong to which group, and which group a switch turns on and off."""
+    by_id = {entity["id"]: entity for entity in record.entities}
+
+    def parent_entity(entity: dict) -> Optional[dict]:
+        """The entity above, passing over the ones that only place a prefab."""
+        above = by_id.get(entity["parent"])
+        while above is not None and above["prefab"]["isContainer"]:
+            above = by_id.get(above["parent"])
+        return above
+
+    active: Dict[int, bool] = {}
+    for item in objects:                                    # parents come before their children
+        above = active.get(item["parent"], True) if item["parent"] >= 0 else True
+        active[item["index"]] = bool(item.get("activeSelf", True)) and above
+
+    misplaced, wrong_state, parents_compared, states_compared = [], [], 0, 0
+    for item in objects:
+        entity = entity_of.get(item["index"])
+        if entity is None:
+            continue
+        if "startsActive" in entity:
+            states_compared += 1
+            if bool(entity["startsActive"]) != active[item["index"]]:
+                wrong_state.append(f"{item['path']} ({'on' if active[item['index']] else 'off'} in Unity)")
+        if item["parent"] >= 0 and item["parent"] in entity_of:
+            parents_compared += 1
+            above = parent_entity(entity)
+            if above is None or above["id"] != entity_of[item["parent"]]["id"]:
+                misplaced.append(f"{item['path']} (under '{above['name'] if above else 'nothing'}')")
+
+    def row(name: str, compared: int, wrong: List[str], what: str) -> dict:
+        result = {"name": name, "path": f"{compared} object(s) compared", "source": "(scene structure)",
+                  "status": "fail" if wrong else "pass"}
+        if wrong:
+            result["signature"] = f"scene: {what}"
+            result["residual"] = f"{len(wrong)} of {compared}: " + "; ".join(wrong[:5])
+            result["all"] = wrong
+        return result
+
+    return [row("(hierarchy)", parents_compared, misplaced, "objects under another parent than in Unity"),
+            row("(active state)", states_compared, wrong_state, "objects that start active where Unity has them off, or the reverse")]
+
+
+# What Unity calls the components the converter has a counterpart for, or
+# that say nothing on their own (`platforms.unity.unconverted.SILENT`).
+CONVERTED_COMPONENTS = frozenset(build_dispatch_table(load_component_processors())) | SILENT
+NOTE_TYPE, TAG_TYPE = "EditorCommentComponent", "EditorTagComponent"
+
+
+def notes_row(cycle: Cycle, objects: List[dict], entity_of: Dict[int, dict], record) -> dict:
+    """One row about what a scene's objects carry that the converter has no
+    counterpart for (scripts, animators, timelines, cameras), over every
+    object that has an entity:
+
+      - each such component Unity lists on the object is named in a note
+        on the entity (`platforms.unity.unconverted`), a script by the
+        class name Unity itself gives it;
+      - the engine took the note for a Comment component;
+      - the object's Unity tag is the entity's tag.
+
+    What a note says is read from the converted files (the entity's own
+    prefab, and the level's patch for what the scene adds onto a placed
+    prefab); that the component is there is read from the probe."""
+    files: Dict[str, dict] = {}
+
+    def converted(template: str) -> dict:
+        if template not in files:
+            files[template] = _read_json(cycle.bed.o3de_root / template)
+        return files[template]
+
+    # The level's own file: the one its own entities come from.
+    level = converted(next((entity["prefab"]["template"] for entity in record.entities
+                           if "/" not in entity["prefab"]["instancePath"]), ""))
+
+    def written(entity: dict) -> Tuple[List[str], List[str]]:
+        """The lines of an entity's notes, and its tags, as the files have them."""
+        prefab = entity["prefab"]
+        components = (converted(prefab["template"]).get("Entities", {}).get(prefab["alias"], {})
+                      .get("Components", {}))
+        notes = [c for c in components.values() if isinstance(c, dict) and c.get("$type") == NOTE_TYPE]
+        tags = [tag for c in components.values() if isinstance(c, dict) and c.get("$type") == TAG_TYPE
+                for tag in c.get("Tags", [])]
+        # What the scene adds onto an object of a placed prefab, and what a
+        # prefab adds onto an object of one it places (a variant onto its
+        # base): a patch of that placement, by the entity's path below it.
+        # The files from the level down to the entity's own prefab each
+        # hold the next one as an instance.
+        placements = prefab["instancePath"].split("/")[1:]
+        holder = level
+        for depth, placement in enumerate(placements):
+            instance = holder.get("Instances", {}).get(placement, {})
+            inside = "".join(f"/Instances/{below}" for below in placements[depth + 1:])
+            added_here = (f"{inside}/Entities/{prefab['alias']}/Components/{ADDED_NOTE}",
+                          f"/ContainerEntity/Components/{ADDED_NOTE}")
+            notes += [patch["value"] for patch in instance.get("Patches", [])
+                      if patch["path"].startswith(added_here)]
+            holder = converted(instance.get("Source", ""))
+        lines = [line[2:] for note in notes for line in note.get("Configuration", "").split("\n")
+                 if line.startswith("- ")]
+        return lines, tags
+
+    def named(component: str, lines: List[str]) -> bool:
+        return any(line == component or line.startswith((f"{component} ", f"{component},", f"{component}:"))
+                   for line in lines)
+
+    compared, wrong = 0, []
+    for item in objects:
+        entity = entity_of.get(item["index"])
+        if entity is None:
+            continue
+        expected = [component for component in item.get("components", []) if component not in CONVERTED_COMPONENTS]
+        tag = item.get("tag", "Untagged")
+        if not expected and tag == "Untagged":
+            continue
+        compared += 1
+        lines, tags = written(entity)
+        missing = [component for component in expected if not named(component, lines)]
+        if missing:
+            wrong.append(f"{item['path']} (not noted: {', '.join(missing[:4])})")
+        elif expected and entity.get("notes", 1) < 1:
+            wrong.append(f"{item['path']} (its note is no Comment component in the engine)")
+        elif tag != "Untagged" and (tags != [tag] or entity.get("tags", 1) != 1):
+            wrong.append(f"{item['path']} (tag '{tag}' in Unity, {tags or 'none'} here)")
+
+    row = {"name": "(notes)", "path": f"{compared} object(s) compared", "source": "(scene structure)",
+           "status": "fail" if wrong else "pass"}
+    if wrong:
+        row["signature"] = "scene: unconverted components not noted, or a tag not carried"
+        row["residual"] = f"{len(wrong)} of {compared}: " + "; ".join(wrong[:5])
+        row["all"] = wrong
+    return row
+
+
+def objects_inside(cycle: Cycle, unity_objects: List[dict], placement_alias: str,
+                   placed_entities: Dict[Tuple[str, str], dict]) -> dict:
+    """Where the objects of one placement stand, each against Unity's:
+    ``{"objects": compared, "off": out of tolerance, "worst": the worst one}``.
+
+    A placement's root says where the placement stands. What a placement
+    does to its prefab shows below the root: a scale by axis or a mirror
+    reaches every object inside it in Unity, and in O3DE only by the
+    patches the converter writes for it. An object the converter made no
+    entity for (a lower level of detail, a nested model it does not know)
+    is not compared."""
+    compared, off, worst, worst_text = 0, 0, 0.0, ""
+    for item in unity_objects:
+        entity, traced = _entity_in_placement(cycle, placement_alias, item, placed_entities)
+        if entity is None or in_user_interface(item):
+            continue
+        expected = cmp.unity_matrix_to_o3de(matrix_from_rows(item["matrix"]))
+        element = transform_element(cycle, expected, own_transform(entity_matrix(entity), traced), traced or {})
+        compared += 1
+        if element["status"] != "fail":
+            continue
+        off += 1
+        delta = element["delta"]
+        size = delta["position_mm"] + 1000.0 * delta["scale_error"] + delta["rotation_deg"]
+        if size >= worst:
+            worst, worst_text = size, f"{item['path'].split('/')[-1]}: {element['residual']}"
+    return {"objects": compared, "off": off, "worst": worst_text}
+
+
+def _entity_in_placement(cycle: Cycle, placement_alias: str, item: dict,
+                         placed_entities: Dict[Tuple[str, str], dict]):
+    """The entity made of an object inside a scene's placement, and its
+    trace record; (None, None) when there is none. The object's identity
+    chain starts with its id in the scene; the links after that are followed
+    through the trace as for a prefab (``resolve_entity``)."""
+    path = placement_alias
+    for link in item["identity"][1:]:
+        traced = cycle.trace.prefab(link["guid"])
+        if traced is None:
+            return None, None
+        if link["instanceFileId"]:
+            nested = next((i for i in traced["instances"] if i["go_file_id"] == link["instanceFileId"]), None)
+            if nested is not None:
+                path = f"{path}/{nested['instance_alias']}"
+                continue
+        traced_entity = next((e for e in traced["entities"] if e["go_file_id"] == link["fileId"]), None)
+        if traced_entity is None:
+            return None, None
+        return placed_entities.get((path, traced_entity["entity_id"])), traced_entity
+    return None, None
+
+
+def placement_shows(cycle: Cycle, unity_objects: List[dict], entities: List[dict]) -> Dict[str, list]:
+    """What one placement of a scene shows and collides with, as
+    ``{"models": [in Unity, in O3DE], "collider shapes": [in Unity, in O3DE]}``.
+
+    This is how a placement's own changes to its prefab are judged: a
+    collider or a renderer it removes or switches off is one fewer here, on
+    both sides or the row fails.
+
+    In Unity: the mesh renderers that are switched on and show a mesh, and
+    the colliders that are switched on and have a shape, over every object
+    of the placement - also the objects that are switched off as a whole,
+    since an entity that starts inactive still holds its components. A
+    placement with a LOD group is not counted for models (the lower levels
+    are dropped on purpose): its count is None."""
+    has_lods = any(item["lods"] for item in unity_objects)
+    models = sum(1 for item in unity_objects
+                 if item["hasMesh"] and item["hasRenderer"] and item.get("rendererEnabled", True)
+                 and not item.get("skinned") and shows_a_mesh(cycle, item))
+    shapes = sum(1 for item in unity_objects for collider in item["colliders"]
+                 if collider.get("enabled", True)
+                 and (collider["type"] in ("Box", "Sphere", "Capsule") or (collider["type"] == "Mesh" and collider["hasMesh"])))
+    return {"models": [None if has_lods else models, sum(1 for entity in entities if entity.get("mesh"))],
+            "collider shapes": [shapes, sum(len(entity["colliders"]) for entity in entities)]}
 
 
 # The quarter turn about X the converter gives an entity that carries its
@@ -1072,8 +1394,12 @@ def run_compare(bed, arguments) -> int:
     started = time.time()
     cycle = Cycle(bed)
     only = getattr(arguments, "only", "")
+    # A bed whose project marks prefabs measures those; Unity's dump holds
+    # every prefab of the scope.
+    marked = bed.marked_asset_paths()
     entries = [entry for entry in cycle.truth.prefab_entries()
-               if not only or fnmatch.fnmatch(Path(entry["assetPath"]).stem.lower(), only.lower())]
+               if (not only or fnmatch.fnmatch(Path(entry["assetPath"]).stem.lower(), only.lower()))
+               and (marked is None or entry["assetPath"].lower() in marked)]
 
     sheets = bed.report_dir / "sheets"
     if sheets.exists() and not only:

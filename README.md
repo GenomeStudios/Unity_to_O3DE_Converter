@@ -221,12 +221,16 @@ orchestration core and the source-engine-specific parsers. See
 | Several materials of one name on one FBX mesh | Renamed in the converted copy of the model, so each keeps a slot | Working |
 | Nested prefab instances | Nested O3DE instance references | Working |
 | Prefab override — transform | Tier 1 JSON patches | Working |
+| Prefab override — a transform inside the placed prefab (place, rotation, scale by axis), also the root of a prefab nested in it | Patches worked out from the object's own transform with the new values in place: its entity, its colliders, and what stands below it | Working |
 | Prefab override — material slot (`m_Materials.Array.data[N]`) | Tier 3 `assetHint` patches via project entity-map records | Working |
-| Prefab override — `m_IsActive` | Entities start inactive and hidden, with everything below them | Working |
+| Prefab override — `m_IsActive`, and a placement below a switched-off object | Entities start inactive and hidden, with everything below them, through the prefabs nested in the placed one however deep | Working |
 | Prefab override — another mesh (`m_Mesh`, a prefab variant) | Patch on the entity's model | Working |
-| A placement stretched by axis | On the placed prefab's root; not on the objects below it | Partial |
+| A placement stretched by axis or mirrored | Carried into the placed prefab: the objects below its root, every box, sphere and capsule collider, and the prefabs nested in it | Working |
 | Prefab override — a light's range, intensity, colour, spot angles, shadows | Patches on the light's configuration | Working |
-| Prefab override — added/removed components | Logged to coverage, not emitted | Pending |
+| Prefab override — a component removed, or switched off (`m_Enabled`) | The component, or the entity made for it, removed from the placement | Working |
+| Prefab override — a rigid body's mass, drag, gravity, kinematic | Patches on the rigid body's configuration | Working |
+| Prefab override — a component switched on that the prefab has off; a collider added | Counted and named in the coverage report | Pending |
+| A component that is switched off in its file | Not written (O3DE has no such switch on a mesh or a collider); named in the entity's note | Working |
 | Lights — Directional / Point / Spot / Area | EditorDirectionalLightComponent / EditorAreaLightComponent (simple point, simple spot), Unity's range as an explicit radius | Working |
 | Spot light direction | The light's own entity turned when it holds only the light, else a child entity (option) | Working |
 | Scene → `<output>/<SceneName>/<SceneName>.prefab` | O3DE nested level convention; the name holds only letters, digits, `_` and `-` (the Editor's Open Level dialog takes no other character, so a space becomes `_`) | Working |
@@ -237,7 +241,10 @@ orchestration core and the source-engine-specific parsers. See
 | Terrain heightmap extraction | — | Pending (F-7) |
 | Terrain layers kept as `.terrainlayer` assets (Unity 2018.3 and later) | Read like the layers of an older terrain | Working |
 | LOD groups | The best level kept, the others dropped | Partial |
-| Skinned meshes, Animator, joints, particle systems, cameras, reflection probes | Logged to coverage, not emitted | Pending |
+| Scripts, animators, timelines, cameras, virtual cameras, effects, sprites, audio, skinned meshes | Not converted. The object keeps its place, parent, name and active state, and its entity carries a note (Comment component) naming each: a script by its class name, a camera with its lens. A script a scene adds onto a placed prefab is noted on that object's entity | Noted |
+| An object's Unity tag | The entity's tag (Tag component) | Working |
+| The objects of a user interface (`RectTransform`) | Kept in their hierarchy; where the layout puts them is not converted | Partial |
+| A placement of something that is not converted (a 2D rig) | An empty entity in its place, with what hangs below it and a note | Noted |
 | Mesh pivot / coordinate rebake | — | [Known issue](#known-issues) |
 
 ---

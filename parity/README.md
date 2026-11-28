@@ -25,6 +25,9 @@ A bed is a config in `parity/configs/` and the conversion project it names. Seve
 | `office.json` | `Assets/OfficeAndPoliceStation` | `Assets/OfficePack`, level `Bench_Parity_Office` | `user/Parity` |
 | `tirgames.json` | `Assets/TirgamesAssets` | `Assets/TirgamesPack`, level `Bench_Parity_Tirgames` | `user/Parity_Tirgames` |
 | `nature.json` | `Assets/NatureManufacture Assets` of another Unity project (Unity 6) | `Assets/NatureManufacture` in the source's own folders, level `Bench_Parity_Nature` | `user/Parity_Nature` |
+| `alchemist.json` | `Assets/BK_AlchemistHouse` of a third Unity project | In the source's own folders, level `Bench_Parity_Alchemist` | `user/Parity_Alchemist` |
+| `alienforest.json` | `Assets/Alien Fantasy Forest` of that project | In the source's own folders, level `Bench_Parity_AlienForest` | `user/Parity_AlienForest` |
+| `dellago.json` | The whole `Assets` of a game's Unity project: 576 marked prefabs (both packs and the project's own) and six scenes that are the game's levels | `Assets/DelLago` in the source's own folders, levels under `Levels/DelLago`, level `Bench_Parity_DelLago` | `user/Parity_DelLago` |
 
 A bed's Unity project is the one its scope lies in; each is opened with the Editor of its own version.
 
@@ -77,6 +80,26 @@ A failing element has a **residual**, the correction that would put it right, re
 geometry": `shift (x, y, z) m`, `rot Z 180`, `mirror X`, `scale x0.01`, or a combination. Elements with the same kind
 of residual on the same kind of FBX form a **cluster**. Fix a cluster in the converter, run a cycle, and the report's
 last section says what closed, what opened and what regressed.
+
+### A scene's rows
+
+A converted scene is measured as a level of its own. It has one row for each of its own objects and for each
+prefab it places:
+
+| Row | Passes when |
+|---|---|
+| a scene object | Its entity stands where Unity's object stands. |
+| a placement | Its root stands where Unity's does; it shows as many models and holds as many collider shapes as Unity's; and every object *inside* it stands where Unity's does (what a placement's scale and overrides do shows below the root). |
+| `(hierarchy)` | Every object's entity hangs under the entity of the object Unity has it under, through placed prefabs and the prefabs nested in them. (An entity that only places a prefab is passed over.) |
+| `(active state)` | Every entity starts active exactly when its object is active in Unity, itself and everything above it. |
+| `(notes)` | Every component Unity lists on an object and the converter has no counterpart for is named in a note on the entity, a script by the class name Unity gives it; the engine holds the note as a Comment component; the object's tag is the entity's. |
+
+The last three are one row each for the whole scene, with the number of objects compared and the first ones that
+differ; `report.json` holds all of them under `all`. They are what a port of a level's gameplay stands on: which
+pieces belong to which group, which group a switch turns on and off, and what sat on each piece.
+
+An object of a user interface (it has a rect transform) is `unmeasured` where it stands: its layout is not
+converted. A position is not held to less than four steps of a 32-bit float at its distance from the origin.
 
 The "Mesh import" table sets each model, in its own space, against Unity's mesh in its own space. It separates what
 the mesh import rule got wrong from what the entity's transform got wrong.

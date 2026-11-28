@@ -69,8 +69,9 @@ class RigidbodyComponentProcessor(ComponentProcessor):
         if go.has_rigidbody:
             self._emit_dynamic(go, entity, ctx)
             ctx.stats["Rigid bodies"] = ctx.stats.get("Rigid bodies", 0) + 1
-        elif go.colliders:
+        elif any(not collider.get('off') for collider in go.colliders):
             self._emit_static(entity, ctx)
+            go.component_data['static_body'] = True
             ctx.stats["Rigid bodies"] = ctx.stats.get("Rigid bodies", 0) + 1
         else:
             ctx.log(f"  [Physics] No rigidbody and no colliders — nothing to emit")

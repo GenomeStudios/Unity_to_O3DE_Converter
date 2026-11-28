@@ -49,7 +49,7 @@ def refuses_non_uniform_scale(go) -> bool:
     """Whether the entity made of ``go`` carries a capsule or a sphere
     itself, and so cannot be given a non-uniform scale afterwards (as a
     prefab that nests it would, for a stretched instance)."""
-    return any(collider.get('global_index', 0) == 0
+    return any(collider.get('global_index', 0) == 0 and not collider.get('off')
                and collider.get('type') in ('CapsuleCollider', 'SphereCollider')
                and not needs_own_entity(collider, stretched=False)
                for collider in go.colliders)
@@ -102,6 +102,21 @@ def scale_component(scale, ctx: ProcessingContext) -> Dict:
         'Id':              ctx.generate_component_id(),
         'NonUniformScale': [float(value) for value in scale],
     }
+
+
+def colliders_to_write(go, kind: str) -> List[Dict]:
+    """An object's colliders of one kind that are written: all but the ones
+    switched off (``prefab.parse_component``)."""
+    return [collider for collider in go.colliders if collider['type'] == kind and not collider.get('off')]
+
+
+def note_emitted(collider: Dict, entity: Dict, child_id: Optional[str], components: List[str]) -> None:
+    """Note on a parsed collider where it was written: the entity, whether
+    that entity is the collider's own, and the components written for it.
+    The prefab's entity map keeps this, for a placement that removes the
+    collider or switches it off (``prefab_writer.removed_component_patches``)."""
+    collider['emitted'] = {"entity": child_id or entity['Id'], "own": child_id is not None,
+                           "components": list(components)}
 
 
 def _resolve_target(
@@ -219,7 +234,7 @@ class BoxColliderProcessor(ComponentProcessor):
     # -------------------------------------------------------------------------
 
     def emit(self, go, entity: Dict, ctx: ProcessingContext) -> List[str]:
-        my_colliders = [c for c in go.colliders if c['type'] == 'BoxCollider']
+        my_colliders = colliders_to_write(go, 'BoxCollider')
         if not my_colliders:
             return []
 
@@ -245,6 +260,7 @@ class BoxColliderProcessor(ComponentProcessor):
 
             _write_box_shape(target_comps, collider, go, ctx,
                              on_object=(child_id is None or scale is not None), flips=flips)
+            note_emitted(collider, entity, child_id, ['EditorBoxShapeComponent', 'EditorShapeColliderComponent'])
             ctx.log(
                 f"  [Physics] ✓ BoxCollider [{global_idx}] → "
                 f"{'main entity' if child_id is None else 'child entity'}"

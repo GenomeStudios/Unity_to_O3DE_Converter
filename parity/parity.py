@@ -118,6 +118,16 @@ class Bed:
                 sources[record["source_guid"]] = _project_relative_path(file)
         return sources
 
+    def marked_asset_paths(self) -> Optional[set]:
+        """The prefabs the bed's project marks, as Unity names them
+        (``assets/pack/chair.prefab``, lower case); None when it marks none
+        and every prefab of the scope is converted."""
+        if not self.project.stage_settings("asset_processor").get("selected_prefabs"):
+            return None
+        from platforms.unity.bridge import unity_bridge
+        unity_root = unity_bridge.find_unity_project_root(Path(self.project.scope_root))
+        return {path.relative_to(unity_root).as_posix().lower() for path in converter_cli.marked_prefabs(self.project)}
+
     def level_name(self, scene_file: Path) -> str:
         """The name of the level a marked scene is converted into: the name
         the scene stage gives it among the bed's scenes

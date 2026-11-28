@@ -51,11 +51,16 @@ from typing import Dict, List, Optional, Tuple
 import matrix3
 from platforms.unity.components.base import ProcessingContext
 from platforms.unity.components.box_collider import refuses_non_uniform_scale
+from targets.o3de.active_state import active_switches, nested_record, state_patches
+from targets.o3de.placement_scale import (
+    nested_placement_facts, object_records, placement_scale_patches, resolve_transform_overrides,
+)
 from platforms.unity.components.light import (
     PLACEMENT_DEFAULT, PLACEMENT_OPTION, SPOT_TURN_MATRIX, light_record, override_configuration,
     turns_its_entity,
 )
 from platforms.unity.types import GameObject, Transform
+from platforms.unity.unconverted import PREFAB_NOTE_HEADING, placement_note_patches
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +159,9 @@ UNIFORM_SCALE = "UniformScale"
 # and is hidden in the Editor by its visibility component. The Editor hides
 # what is below a hidden entity; the runtime does not deactivate what is
 # below an inactive one, so every entity below is marked as well.
+#
+# Here: the entities of a prefab's own file. What a placement switches, and
+# how that reaches the prefabs nested in it, is ``targets.o3de.active_state``.
 # =============================================================================
 
 def inactive_objects(game_objects: Dict) -> set:
@@ -184,59 +192,6 @@ def mark_inactive(entity: Dict) -> None:
     entity["IsRuntimeActive"] = False
     entity["Components"].setdefault("EditorVisibilityComponent", {
         "$type": "EditorVisibilityComponent"})["VisibilityFlag"] = False
-
-
-def active_state_patches(target_go_id: str, active: bool, sidecar: Optional[Dict]) -> List[Dict]:
-    """The patches that switch an object inside a nested instance off or on,
-    with everything below it. ``target_go_id`` is the object's file id in
-    the source prefab; the prefab's root, or "", means the whole instance.
-
-    Switched on, the objects below come on too, except the ones the source
-    prefab itself has switched off and what is below those."""
-    sidecar = sidecar or {}
-    aliases = sidecar.get("entity_aliases", {})
-    parents = sidecar.get("parents", {})
-    switched_off = set(sidecar.get("inactive", []))
-    extras = sidecar.get("extra_entities", {})
-    root_id = next((go_id for go_id, alias in aliases.items() if alias == sidecar.get("root_entity")), "")
-    whole_instance = not target_go_id or target_go_id == root_id
-    if not whole_instance and target_go_id not in aliases:
-        return []
-
-    def shown(go_id: str) -> bool:
-        """Whether an object below the target ends up showing."""
-        if not active:
-            return False
-        while go_id and go_id != target_go_id and go_id != root_id:
-            if go_id in switched_off:
-                return False
-            go_id = parents.get(go_id, "")
-        return True
-
-    def below_target(go_id: str) -> bool:
-        while go_id:
-            if go_id == target_go_id:
-                return True
-            go_id = parents.get(go_id, "")
-        return False
-
-    patches: List[Dict] = []
-
-    def set_state(entity_path: str, state: bool) -> None:
-        patches.append({"op": "add", "path": f"{entity_path}/IsRuntimeActive", "value": state})
-        patches.append({"op": "add",
-                        "path": f"{entity_path}/Components/EditorVisibilityComponent/VisibilityFlag",
-                        "value": state})
-
-    if whole_instance:
-        set_state("/ContainerEntity", active)
-    for go_id, alias in aliases.items():
-        if whole_instance or below_target(go_id):
-            state = shown(go_id)
-            set_state(f"/Entities/{alias}", state)
-            for extra in extras.get(go_id, []):
-                set_state(f"/Entities/{extra}", state)
-    return patches
 
 
 def with_mesh_stretch(go: GameObject, o3de_transform: Transform, needs_nonuniform: bool):
@@ -343,6 +298,9 @@ def create_o3de_prefab(worker, root_go: GameObject, all_game_objects: Dict,
     # both for this prefab only.
     worker._inactive_ids = inactive_objects(all_game_objects)
     worker._extra_entities = {}
+    # What this prefab keeps of each prefab placed in it, for the active
+    # states of a placement of this one (`active_state.nested_record`).
+    worker._nested_records = {}
     # ContainerEntity uses the root GameObject's name.
     prefab_data = {
         "ContainerEntity": create_container_entity(worker, root_go),
@@ -506,6 +464,30 @@ def write_entity_map_sidecar(worker,
                                        if not go.is_active and go.file_id in entity_id_map),
         "extra_entities":       {go_id: list(ids) for go_id, ids in
                                  (getattr(worker, "_extra_entities", None) or {}).items() if ids},
+        # The prefabs placed in this one, each with its own structure: a
+        # switch reaches every entity below it, however deep it is nested.
+        "nested":               dict(getattr(worker, "_nested_records", None) or {}),
+        # {Unity collider file id: where it was written (`note_emitted`) and its
+        # object}; the objects whose entity got a static rigid body for its
+        # colliders; the components written for what an object shows; and
+        # {Unity Rigidbody file id: its object}. For a placement that removes a
+        # component, switches one off, or sets a rigid body's values.
+        "collider_owners":      {collider["file_id"]: dict(collider["emitted"], object=go.file_id)
+                                 for go in all_game_objects.values() for collider in go.colliders
+                                 if collider.get("file_id") and collider.get("emitted")},
+        "static_body_objects":  sorted(go.file_id for go in all_game_objects.values()
+                                       if go.component_data.get("static_body") and go.file_id in entity_id_map),
+        "mesh_components":      {go.file_id: list(go.component_data["mesh_components"])
+                                 for go in all_game_objects.values()
+                                 if go.component_data.get("mesh_components") and go.file_id in entity_id_map},
+        "rigidbody_owners":     {go.component_ids["Rigidbody"]: go.file_id
+                                 for go in all_game_objects.values()
+                                 if go.has_rigidbody and "Rigidbody" in go.component_ids
+                                 and go.file_id in entity_id_map},
+        # Every object as a placement with a scale of its own needs it
+        # (`placement_scale.object_records`).
+        "objects":              object_records(all_game_objects, entity_id_map,
+                                               getattr(worker, "_collision_config_mapping", None)),
         "transform_owners":     {str(transform_id): str(owner)
                                  for transform_id, owner in (transform_map or {}).items()
                                  if str(owner) in entity_id_map},
@@ -538,6 +520,14 @@ def load_entity_map_sidecar(worker, source_prefab_path: Path) -> Optional[Dict]:
 # ---------------------------------------------------------------------------
 # Container + nested-instance + bare-entity emitters
 # ---------------------------------------------------------------------------
+
+def entity_map_by_guid(worker, guid: str) -> Optional[Dict]:
+    """The entity map of the prefab with this Unity guid, when this run has
+    converted it already (a nested prefab is converted before the one that
+    nests it)."""
+    source = worker.asset_db.resolve_guid(guid) if guid else None
+    return load_entity_map_sidecar(worker, source) if source else None
+
 
 def create_container_entity(worker, root_go: GameObject) -> Dict:
     """Build the prefab's top-level ContainerEntity dict from
@@ -605,7 +595,7 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
 
     Tier 1 = Transform (translate/rotate/scale on ContainerEntity).
     Tier 2 = m_IsActive (the object and everything below it switched
-              off or on — ``active_state_patches``).
+              off or on — ``targets.o3de.active_state``).
     Tier 3 = m_Materials.Array.data[N] (the slot's entry added on the
               entity of the renderer the override targets —
               ``material_override_patches``; label key = FBX-internal
@@ -657,7 +647,8 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
 
     # Scale: what the placement sets, on the instance's root entity.
     sidecar = load_entity_map_sidecar(worker, prefab_path)
-    patches += instance_scale_patches(go, sidecar, generate_component_id(worker), worker.coverage.warn)
+    patches += instance_scale_patches(go, sidecar, generate_component_id(worker), worker.coverage.warn,
+                                      lambda guid: entity_map_by_guid(worker, guid))
 
     # TIER 2 + TIER 3 — walk modifications by propertyPath.
     entity_aliases = (sidecar or {}).get("entity_aliases", {})
@@ -669,11 +660,20 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
             f"non-transform overrides on nested instance '{go.name}' cannot be targeted."
         )
 
-    # An instance that is switched off where it is placed, or sits below
-    # an object that is: all of it off. (Its own overrides come after and
-    # may switch parts back on, as in Unity.)
-    if go.file_id in getattr(worker, "_inactive_ids", ()):
-        patches += active_state_patches("", False, sidecar)
+    # Which of the instance's entities start active: what the placement
+    # switches itself, and all of it off when it sits below an object that
+    # is switched off. That reaches the prefabs nested in it as well.
+    state, switched_objects = state_patches(sidecar, active_switches(go.prefab_modifications),
+                                            go.file_id not in getattr(worker, "_inactive_ids", ()))
+    patches += state
+
+    # What this prefab adds onto the placed one's objects and the converter
+    # has no counterpart for (a variant's scripts on its base): a note on
+    # each such object's entity.
+    added = go.component_data.get("added_unconverted")
+    if added:
+        patches += placement_note_patches(added, sidecar, lambda: generate_component_id(worker),
+                                          PREFAB_NOTE_HEADING)
 
     # Transform overrides on objects inside the instance.
     patches += child_transform_patches(go.prefab_modifications, sidecar, go.name, worker.coverage.warn)
@@ -689,6 +689,9 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
     # same target. Collect them first to know the slot count per target.
     material_overrides: Dict[str, Dict[int, str]] = {}
 
+    # Values of the rigid bodies inside the instance.
+    patches += rigidbody_override_patches(go.prefab_modifications, sidecar, worker.coverage)
+
     for mod in go.prefab_modifications:
         prop_path = (mod.get('propertyPath') or '').strip()
         value     = mod.get('value', None)
@@ -696,7 +699,12 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
         target    = mod.get('target') or {}
         target_id = str(target.get('fileID', ''))
 
-        if overrides_a_light(mod, sidecar) or prop_path == 'm_Mesh':
+        if (overrides_a_light(mod, sidecar) or prop_path in ('m_Mesh', 'm_Enabled')
+                or overrides_a_rigidbody(mod, sidecar)):
+            continue
+        if not_carried_reason(prop_path):
+            worker.coverage.record_modification(prop_path, handled=False, example_value=value,
+                                                not_carried=not_carried_reason(prop_path))
             continue
 
         # Transform/name overrides were already projected onto go.transform / go.name
@@ -709,9 +717,8 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
 
         # --- Tier 2: m_IsActive (on the GameObject) ---
         if prop_path == 'm_IsActive':
-            state_patches = active_state_patches(target_id, str(value) != '0', sidecar)
-            patches.extend(state_patches)
-            worker.coverage.record_modification(prop_path, handled=bool(state_patches), example_value=value)
+            worker.coverage.record_modification(prop_path, handled=target_id in switched_objects,
+                                                example_value=value)
             continue
 
         # --- Tier 3: material slot override ---
@@ -737,14 +744,15 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
     patches += material_override_patches(
         material_overrides, sidecar, worker.material_hint_for, go.name, worker.coverage)
 
-    # Sibling fields (added / removed / added GOs) — record and skip.
+    # What the placement takes away: last, so nothing above patches what is gone.
+    patches += removed_component_patches(go, sidecar, worker.coverage)
+
+    # Sibling fields (added components / added GOs) — record and skip.
     for _ in go.prefab_added_components:    worker.coverage.record_added_component()
-    for _ in go.prefab_removed_components:  worker.coverage.record_removed_component()
     for _ in go.prefab_added_gameobjects:   worker.coverage.record_added_gameobject()
-    if (go.prefab_added_components or go.prefab_removed_components
-            or go.prefab_added_gameobjects):
+    if go.prefab_added_components or go.prefab_added_gameobjects:
         worker.coverage.warn(
-            f"Nested instance '{go.name}' has added/removed components or "
+            f"Nested instance '{go.name}' has added components or "
             f"added GameObjects that are not yet propagated to O3DE patches."
         )
 
@@ -752,6 +760,160 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
         "Source":  source_path,
         "Patches": patches,
     }
+
+
+# =============================================================================
+# WHAT A PLACEMENT TAKES AWAY, AND WHAT IT SETS ON A RIGID BODY
+# =============================================================================
+
+# Overrides that have nothing to be carried into, by the first part of their
+# path, each with its reason. They are counted and named, not called unhandled.
+NOT_CARRIED = {
+    'm_RootOrder':                 "the object's place among its siblings",
+    'm_LocalEulerAnglesHint':      "the Inspector's own display of a rotation",
+    'm_ConstrainProportionsScale': "a switch of the Inspector",
+    'm_StaticEditorFlags':         "Unity's static flags (batching, baked lighting, navigation)",
+    'm_Layer':                     "Unity's layer; collision layers are set in the conversion project",
+    'm_TagString':                 "Unity's tag",
+    'm_Icon':                      "the object's icon in the Unity editor",
+    'm_DynamicOccludee':           "Unity's occlusion culling",
+    'm_StaticShadowCaster':        "Unity's shadow caching",
+    'm_ScaleInLightmap':           "baked lighting",
+    'm_ReceiveGI':                 "baked lighting",
+    'm_LightProbeUsage':           "baked lighting",
+    'm_ReflectionProbeUsage':      "reflection probes",
+    'm_MotionVectors':             "a switch of Unity's renderer",
+}
+
+# A rigid body's values as Unity stores them, and as the rigid body component holds them.
+RIGIDBODY_FIELDS = {
+    'm_Mass':        ('Mass', float),
+    'm_Drag':        ('Linear damping', float),
+    'm_AngularDrag': ('Angular damping', float),
+    'm_UseGravity':  ('Gravity Enabled', lambda value: str(value) != '0'),
+    'm_IsKinematic': ('Kinematic', lambda value: str(value) != '0'),
+}
+
+
+def not_carried_reason(prop_path: str) -> str:
+    """Why an override has nothing to be carried into; "" when it has."""
+    return NOT_CARRIED.get((prop_path or '').split('.', 1)[0], "")
+
+
+def overrides_a_rigidbody(mod: Dict, sidecar: Optional[Dict]) -> bool:
+    """Whether an override names a rigid body of the source prefab."""
+    owners = (sidecar or {}).get("rigidbody_owners") or {}
+    return str((mod.get('target') or {}).get('fileID', '')) in owners
+
+
+def rigidbody_override_patches(modifications: List[Dict], sidecar: Optional[Dict], coverage) -> List[Dict]:
+    """The patches for the values a placement sets on the rigid bodies of
+    its prefab: mass, damping, gravity, kinematic (``RIGIDBODY_FIELDS``). An
+    override of anything else on a rigid body is counted as not carried."""
+    sidecar = sidecar or {}
+    owners, aliases = sidecar.get("rigidbody_owners") or {}, sidecar.get("entity_aliases") or {}
+    patches = []
+    for mod in modifications:
+        target = str((mod.get('target') or {}).get('fileID', ''))
+        if target not in owners:
+            continue
+        path, value = (mod.get('propertyPath') or '').strip(), mod.get('value')
+        field, alias = RIGIDBODY_FIELDS.get(path), aliases.get(owners[target])
+        if field is None or alias is None or value in (None, ''):
+            coverage.record_modification(path, handled=False, example_value=value)
+            continue
+        patches.append({"op": "add",
+                        "path": f"/Entities/{alias}/Components/EditorRigidBodyComponent/Configuration/{field[0]}",
+                        "value": field[1](value)})
+        coverage.record_modification(path, handled=True, example_value=value)
+    return patches
+
+
+def removed_component_patches(go: GameObject, sidecar: Optional[Dict], coverage) -> List[Dict]:
+    """The patches for what a placement takes away from its prefab: the
+    components it removes (``m_RemovedComponents``) and the ones it switches
+    off (``m_Enabled`` set to 0). Both are components that are not there in
+    O3DE, which has no such switch on a mesh or a collider.
+
+      - a collider: its components leave its entity, or its entity goes
+        when that is the collider's own. The object's static rigid body
+        goes with its last collider;
+      - a mesh renderer, or the mesh filter beside it: the object's model
+        and materials go.
+    A component of another kind (a script, an animator) was never written,
+    so there is nothing to take away; it counts as carried. One the entity
+    map does not know (it lies in a prefab nested in the placed one) is
+    counted as not carried.
+
+    ``m_Enabled`` set to 1 on a collider or a renderer switches on what the
+    prefab has off; that component was not written, and the override is
+    counted as not carried.
+
+    These patches belong at the end of a placement's patches: nothing may
+    patch an entity or a component after it is gone."""
+    sidecar = sidecar or {}
+    colliders = sidecar.get("collider_owners") or {}
+    aliases = sidecar.get("entity_aliases") or {}
+    shown = sidecar.get("mesh_components") or {}
+    owner_of_mesh = dict(sidecar.get("mesh_owners") or {})
+    owner_of_mesh.update(sidecar.get("renderer_owners") or {})
+
+    removed = [str(reference.get('fileID', '')) for reference in go.prefab_removed_components
+               if isinstance(reference, dict)]
+    # (A light's switch is the lights' own matter: `light_override_patches`.)
+    lights = sidecar.get("light_owners") or {}
+    switched = {str((mod.get('target') or {}).get('fileID', '')): str(mod.get('value')) != '0'
+                for mod in go.prefab_modifications if (mod.get('propertyPath') or '').strip() == 'm_Enabled'
+                and str((mod.get('target') or {}).get('fileID', '')) not in lights}
+    gone = list(dict.fromkeys(removed + [file_id for file_id, enabled in switched.items() if not enabled]))
+
+    patches: List[Dict] = []
+    carried, unshown = set(), set()
+    for file_id in gone:
+        where = colliders.get(file_id)
+        owner = owner_of_mesh.get(file_id)
+        if where is not None:
+            if where["own"]:
+                patches.append({"op": "remove", "path": f"/Entities/{where['entity']}"})
+            else:
+                patches += [{"op": "remove", "path": f"/Entities/{where['entity']}/Components/{component}"}
+                            for component in where["components"]]
+            carried.add(file_id)
+        elif owner is not None and owner in aliases:
+            if owner in shown and owner not in unshown:
+                patches += [{"op": "remove", "path": f"/Entities/{aliases[owner]}/Components/{component}"}
+                            for component in shown[owner]]
+                unshown.add(owner)
+            carried.add(file_id)
+        elif _is_unwritten(file_id, sidecar):
+            carried.add(file_id)
+
+    # An object left without a collider needs no static rigid body.
+    for object_id in sidecar.get("static_body_objects") or []:
+        own = {file_id for file_id, where in colliders.items() if where["object"] == object_id}
+        if own and own <= set(gone) and object_id in aliases:
+            patches.append({"op": "remove",
+                            "path": f"/Entities/{aliases[object_id]}/Components/EditorStaticRigidBodyComponent"})
+
+    for file_id in removed:
+        coverage.record_removed_component(carried=file_id in carried)
+    for file_id, enabled in switched.items():
+        handled = _is_unwritten(file_id, sidecar) or (not enabled and file_id in carried)
+        coverage.record_modification('m_Enabled', handled=handled, example_value=int(enabled))
+    return patches
+
+
+def _is_unwritten(file_id: str, sidecar: Dict) -> bool:
+    """Whether a component of the source prefab is one the converter writes
+    nothing for: it is none of the colliders, renderers, filters, lights and
+    rigid bodies the entity map knows. Then there is nothing to take away.
+    A map without the lists of this version says nothing."""
+    if "collider_owners" not in sidecar:
+        return False
+    known = set()
+    for listed in ("collider_owners", "renderer_owners", "mesh_owners", "light_owners", "rigidbody_owners"):
+        known.update(sidecar.get(listed) or {})
+    return file_id not in known
 
 
 def overridden_root_scale(modifications: List[Dict]) -> Dict[str, float]:
@@ -772,8 +934,76 @@ def overridden_root_scale(modifications: List[Dict]) -> Dict[str, float]:
     return overridden
 
 
-def instance_scale_patches(go: GameObject, sidecar: Optional[Dict], component_id: int, warn) -> List[Dict]:
-    """The patches for the scale a placement gives its prefab.
+def inside_transform_overrides(modifications: List[Dict], sidecar: Optional[Dict],
+                               instance_name: str, warn) -> Tuple[Dict, Dict]:
+    """What a placement sets on the transforms *inside* its prefab (a door
+    moved in its frame, a trigger box sized to its room, a drawer of a
+    cabinet nested two deep pulled open), as
+    ``placement_scale.resolve_transform_overrides`` sorts them: the ones on
+    the prefab's own objects and nested placements, and the ones further
+    inside a nested placement. The placement's own root is not among them.
+    A transform the prefab's entity map does not hold is reported through
+    ``warn``."""
+    from platforms.unity.prefab import root_override_target
+
+    root_target = root_override_target(modifications)
+    if root_target is None:
+        return {}, {}       # nothing tells the instance's overrides from its objects'
+    values_of: Dict[str, Dict[str, float]] = {}
+    for mod in modifications:
+        path = str(mod.get('propertyPath', '') or '')
+        target = str((mod.get('target') or {}).get('fileID', ''))
+        if target == root_target or not path.startswith(('m_LocalPosition.', 'm_LocalRotation.', 'm_LocalScale.')):
+            continue
+        try:
+            values_of.setdefault(target, {})[path] = float(mod.get('value'))
+        except (TypeError, ValueError):
+            continue
+    own, inner, unknown = resolve_transform_overrides(values_of, sidecar)
+    for target in sorted(unknown):
+        warn(f"Transform override on an object inside nested instance '{instance_name}' "
+             f"(transform fileID={target}) not emitted — the source prefab's entity map "
+             f"does not hold that object.")
+    return own, inner
+
+
+def root_scale_patches(unity, written, sidecar: Dict, component_id: int, instance_name: str, warn,
+                       prefix: str = "") -> Optional[List[Dict]]:
+    """The patches that give a placed prefab's root entity the scale
+    ``unity`` (Unity's axes) where it stands at ``written`` now. ``prefix``
+    is where the placed prefab is in the file that is patched ("" or
+    ``/Instances/<alias>``). None when the scale cannot be written.
+
+    A scale that is the same on all axes becomes the entity's
+    ``UniformScale``; any other an ``EditorNonUniformScaleComponent`` on
+    it, with the uniform scale set to one."""
+    scale = (unity[0], unity[2], unity[1])                       # O3DE's axes
+    # One number for all axes; a negative one is a mirror, which the
+    # entity's uniform scale cannot hold.
+    same_on_all_axes = max(scale) - min(scale) < 0.0001 and scale[0] > 0.0
+    root_alias = sidecar.get("root_entity")
+    components = f"{prefix}/Entities/{root_alias}/Components"
+    uniform_path = f"{components}/TransformComponent/Transform Data/{UNIFORM_SCALE}"
+    stretched = any(abs(factor - 1.0) > 1e-9 for factor in (sidecar.get("root_mesh_stretch") or []))
+    if same_on_all_axes and not stretched:
+        patches = [{"op": "add", "path": uniform_path, "value": scale[0]}]
+        if max(written) - min(written) >= 0.0001 or min(written) <= 0.0:
+            # The root stands at a scale by axis now: taken back.
+            patches.append({"op": "add", "path": f"{components}/EditorNonUniformScaleComponent/NonUniformScale",
+                            "value": [1.0, 1.0, 1.0]})
+        return patches
+
+    by_axis = instance_non_uniform_scale_patches(scale, sidecar, component_id, instance_name, warn, prefix)
+    # The root entity's own uniform scale would multiply with the component's.
+    return ([{"op": "add", "path": uniform_path, "value": 1.0}] + by_axis) if by_axis else None
+
+
+def instance_scale_patches(go: GameObject, sidecar: Optional[Dict], component_id: int, warn,
+                           nested_sidecar=None) -> List[Dict]:
+    """The patches for the scale a placement gives its prefab, and for what
+    it sets on the transforms inside it (``placement_scale``).
+    ``nested_sidecar`` gives the entity map of a prefab by its guid, for
+    the prefabs nested in the placed one.
 
     In Unity a placed prefab's root has the prefab root's own scale unless
     the placement overrides it, and it overrides axis by axis: an axis it
@@ -795,41 +1025,39 @@ def instance_scale_patches(go: GameObject, sidecar: Optional[Dict], component_id
     # What a scale by axis above the placement hands down to it (Unity's
     # axes; `platforms.unity.scale_carry`). The engine passes none of it on.
     inherited = go.component_data.get("inherited_scale")
-    if not overridden and not inherited:
-        return []
     sidecar = sidecar or {}
     stored = sidecar.get("root_scale") or [1.0, 1.0, 1.0]
+    # What the placement sets on transforms inside its prefab. With the
+    # prefab's objects known they are carried with the scale; without,
+    # `child_transform_patches` writes what it can.
+    inside, further = (inside_transform_overrides(go.prefab_modifications, sidecar, go.name, warn)
+                       if sidecar.get("objects") else ({}, {}))
+    if not overridden and not inherited:
+        if not inside and not further:
+            return []
+        return placement_scale_patches(stored, sidecar, lambda: generate_component_id(None), warn, go.name,
+                                       overrides=inside, nested_sidecar=nested_sidecar, inner=further)
     unity = [overridden.get(axis, stored[index]) * (inherited[index] if inherited else 1.0)
              for index, axis in enumerate("xyz")]
     scale = (unity[0], unity[2], unity[1])                       # O3DE's axes
-    same_on_all_axes = max(scale) - min(scale) < 0.0001
+    # What the new scale means for the objects below the root, for every
+    # object's colliders and for the placements nested in the prefab.
+    carried = placement_scale_patches(unity, sidecar, lambda: generate_component_id(None), warn, go.name,
+                                      overrides=inside, nested_sidecar=nested_sidecar, inner=further)
 
-    root_alias = sidecar.get("root_entity")
-    if not root_alias:
-        if same_on_all_axes:
+    if not sidecar.get("root_entity"):
+        if max(scale) - min(scale) < 0.0001 and scale[0] > 0.0:
             return [{"op": "replace",
                      "path": f"/ContainerEntity/Components/TransformComponent/Transform Data/{UNIFORM_SCALE}",
                      "value": scale[0]}]
         return instance_non_uniform_scale_patches(scale, sidecar, component_id, go.name, warn)
 
-    components = f"/Entities/{root_alias}/Components"
-    uniform_path = f"{components}/TransformComponent/Transform Data/{UNIFORM_SCALE}"
-    stretched = any(abs(factor - 1.0) > 1e-9 for factor in (sidecar.get("root_mesh_stretch") or []))
-    if same_on_all_axes and not stretched:
-        patches = [{"op": "add", "path": uniform_path, "value": scale[0]}]
-        if max(stored) - min(stored) >= 0.0001:
-            # The prefab's root has a scale by axis of its own: taken back.
-            patches.append({"op": "add", "path": f"{components}/EditorNonUniformScaleComponent/NonUniformScale",
-                            "value": [1.0, 1.0, 1.0]})
-        return patches
-
-    by_axis = instance_non_uniform_scale_patches(scale, sidecar, component_id, go.name, warn)
-    # The root entity's own uniform scale would multiply with the component's.
-    return ([{"op": "add", "path": uniform_path, "value": 1.0}] + by_axis) if by_axis else []
+    root = root_scale_patches(unity, stored, sidecar, component_id, go.name, warn)
+    return (root + carried) if root is not None else []
 
 
 def instance_non_uniform_scale_patches(scale, sidecar: Optional[Dict], component_id: int,
-                                       instance_name: str, warn) -> List[Dict]:
+                                       instance_name: str, warn, prefix: str = "") -> List[Dict]:
     """The patch that gives a nested instance a non-uniform scale (O3DE
     axes): an ``EditorNonUniformScaleComponent`` added to the instance's
     root entity.
@@ -844,12 +1072,16 @@ def instance_non_uniform_scale_patches(scale, sidecar: Optional[Dict], component
         warn(f"Non-uniform scale on nested instance '{instance_name}' {tuple(scale)} not emitted — "
              f"the source prefab's entity map is not known.")
         return []
-    if (sidecar or {}).get("root_refuses_non_uniform_scale"):
+    # With the prefab's objects known, the root's capsule or sphere moves to
+    # an entity of its own and the objects below follow the scale
+    # (`placement_scale`). Without them, neither can be done:
+    carries = bool((sidecar or {}).get("objects"))
+    if not carries and (sidecar or {}).get("root_refuses_non_uniform_scale"):
         warn(f"Non-uniform scale on nested instance '{instance_name}' {tuple(scale)} not emitted — "
              f"its root carries a capsule or sphere collider, which the engine does not allow "
              f"beside a non-uniform scale.")
         return []
-    if len((sidecar or {}).get("entity_aliases") or {}) > 1:
+    if not carries and len((sidecar or {}).get("entity_aliases") or {}) > 1:
         warn(f"Non-uniform scale on nested instance '{instance_name}' {tuple(scale)} is set on its root "
              f"only: O3DE does not pass a non-uniform scale down, so the objects below the root keep "
              f"their size and place.")
@@ -857,7 +1089,7 @@ def instance_non_uniform_scale_patches(scale, sidecar: Optional[Dict], component
     stretch = (sidecar or {}).get("root_mesh_stretch") or [1.0, 1.0, 1.0]
     return [{
         "op":    "add",
-        "path":  f"/Entities/{root_alias}/Components/EditorNonUniformScaleComponent",
+        "path":  f"{prefix}/Entities/{root_alias}/Components/EditorNonUniformScaleComponent",
         "value": non_uniform_scale_component(
             component_id, [own * factor for own, factor in zip(scale, stretch)]),
     }]
@@ -1013,9 +1245,17 @@ def child_transform_patches(modifications: List[Dict], sidecar: Optional[Dict],
     entity is written with a ``Translate``, so the path exists. A rotation
     can only be set whole, so it needs all four numbers of the override; a
     scale is set when it is the same on all three axes. What cannot be
-    placed is reported through ``warn``."""
+    placed is reported through ``warn``.
+
+    This is what an entity map of an older run allows. With the prefab's
+    objects known (``objects``), the overrides are carried with the
+    placement's scale instead, each object's own transform taken with the
+    new values in place (``instance_scale_patches``), and this writes
+    nothing."""
     from platforms.unity.prefab import root_override_target
 
+    if (sidecar or {}).get("objects"):
+        return []
     root_target = root_override_target(modifications)
     if root_target is None:
         return []           # nothing tells the instance's overrides from its objects'
@@ -1135,6 +1375,12 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
             if getattr(worker, "trace", None) is not None:
                 worker.trace.record_instance(go, instance_id, prefab_path,
                                              instances_dict[instance_id])
+            if hasattr(worker, "_nested_records"):
+                nested_map = load_entity_map_sidecar(worker, prefab_path)
+                worker._nested_records[go.file_id] = dict(
+                    nested_record(go.file_id, go.parent_id, instance_id, nested_map,
+                                  active_switches(go.prefab_modifications)),
+                    **nested_placement_facts(go, overridden_root_scale(go.prefab_modifications), nested_map))
             return f"{instance_id}/ContainerEntity"
         # If we can't find the prefab, fall through to create regular entity.
 
