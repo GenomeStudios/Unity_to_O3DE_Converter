@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from PySide6.QtCore import QObject, Signal
 
@@ -596,6 +596,11 @@ class Project:
     stages_by_platform:  Dict[str, dict] = field(default_factory=dict)
     outputs_by_platform: Dict[str, dict] = field(default_factory=dict)
     active_platform:     str = "unity"
+    # Other conversion projects whose converted assets this one uses instead
+    # of converting them again (the asset packs a game is built from): paths
+    # to their `.u2oproj.json` files, relative to this file's folder or
+    # absolute. Read by `project_references`; never written to.
+    reference_projects:  List[str] = field(default_factory=list)
     _dirty:          bool = field(default=False, repr=False)
 
     # -------------------------------------------------------------------------
@@ -652,6 +657,7 @@ class Project:
             "source_engine":       self.source_engine.value,
             "scope_root":          str(self.scope_root) if self.scope_root else "",
             "o3de_project_root":   str(self.o3de_project_root) if self.o3de_project_root else "",
+            "reference_projects":  list(self.reference_projects),
             "notes":               self.notes,
             "created":             self.created,
             "modified":            self.modified,
@@ -744,6 +750,9 @@ class Project:
         # first open under the new schema.
         preflight_acks = dict(data.get("preflight_acks") or {})
 
+        reference_projects = [str(listed).strip() for listed in (data.get("reference_projects") or [])
+                              if str(listed).strip()]
+
         return cls(
             path=path,
             name=data.get("name", "Untitled"),
@@ -760,6 +769,7 @@ class Project:
             stages_by_platform=stages_by_platform,
             outputs_by_platform=outputs_by_platform,
             active_platform=active_platform,
+            reference_projects=reference_projects,
         )
 
     # -------------------------------------------------------------------------
@@ -858,6 +868,15 @@ class Project:
         new_value: Optional[Path] = Path(path) if path else None
         if new_value != self.o3de_project_root:
             self.o3de_project_root = new_value
+            self._mark_dirty()
+
+    def set_reference_projects(self, listed: List[str]) -> None:
+        """Replace the list of reference projects (paths as
+        `project_references.listed_path_for` writes them), in order: the
+        first listed provides a prefab two of them convert."""
+        new_value = [str(path) for path in listed if str(path).strip()]
+        if new_value != self.reference_projects:
+            self.reference_projects = new_value
             self._mark_dirty()
 
     def physx_setreg_path(self) -> Optional[Path]:

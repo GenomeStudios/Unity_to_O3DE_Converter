@@ -70,12 +70,16 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
                         convert_smoothness_to_roughness: bool,
                         log: Callable[[str], None],
                         trace=None,
-                        options: Optional[dict] = None) -> StageRun:
+                        options: Optional[dict] = None,
+                        references: Optional[list] = None) -> StageRun:
     """Convert the given Unity prefabs, with every material, texture and
     mesh they use, into ``output_path``. ``trace`` is an optional
     ``conversion_trace.ConversionTrace``; ``options`` is
-    ``asset_stage_options(...)``."""
+    ``asset_stage_options(...)``; ``references`` is
+    ``project_references.load_references(project)``: a prefab one of them
+    converted is skipped, the reference's prefab takes its place."""
     from integrated_asset_processor import IntegratedAssetProcessor
+    from project_references import provided_prefabs
 
     log("\n" + "=" * 60)
     log("STARTING ASSET PROCESSING")
@@ -94,7 +98,26 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
         trace=trace,
     )
 
-    log(f"\nProcessing {len(prefab_files)} selected Unity prefab(s)")
+    # A prefab a reference project converted is not converted again: the
+    # reference's prefab takes the place of this project's duplicate
+    # (pack_references D.3).
+    for reference in references or []:
+        log(f"Reference: {reference.summary()}")
+    provided = provided_prefabs(references or [])
+    marked_count = len(prefab_files)
+    if provided:
+        kept = []
+        for prefab_file in prefab_files:
+            guid = processor.asset_db.path_to_guid(Path(prefab_file))
+            if guid in provided:
+                log(f"  skipped {Path(prefab_file).name}: provided by '{provided[guid][0].name}'")
+            else:
+                kept.append(prefab_file)
+        prefab_files = kept
+    provided_count = marked_count - len(prefab_files)
+
+    log(f"\nProcessing {len(prefab_files)} selected Unity prefab(s)"
+        + (f" ({provided_count} more provided by references)" if provided_count else ""))
 
     # A prefab is converted after the ones it nests: placing its overrides
     # needs the nested prefab's entity map.
@@ -121,6 +144,8 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
     log("PROCESSING COMPLETE!")
     log("=" * 60)
     log(f"Prefabs processed : {success_count}/{len(prefab_files)}")
+    if provided_count:
+        log(f"Provided by references: {provided_count} (not converted again)")
     for label, count in asset_stats.items():
         log(f"{label:<20}: {count}")
     log(f"Output            : {output_path}")
@@ -134,6 +159,8 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
     outputs["last_status"] = "warn" if errors else "ok"
 
     summary_parts = [f"Prefabs: {success_count}/{len(prefab_files)}"]
+    if provided_count:
+        summary_parts.append(f"Provided by references: {provided_count}")
     summary_parts += [f"{label}: {count}" for label, count in asset_stats.items()]
 
     return StageRun(
@@ -146,6 +173,7 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
             "last_run":          run_ts,
             "prefabs_processed": success_count,
             "prefabs_total":     len(prefab_files),
+            "prefabs_provided":  provided_count,
             "materials_written": len(processor.processed_materials),
             "textures_copied":   len(processor.processed_textures),
             "meshes_copied":     len(processor.processed_meshes),
@@ -283,7 +311,8 @@ def run_scene_converter(scenes: list, output_dir: str, prefab_dirs: list,
                         asset_processor_outputs: dict,
                         log: Callable[[str], None],
                         trace=None,
-                        asset_stage: Optional[dict] = None) -> StageRun:
+                        asset_stage: Optional[dict] = None,
+                        references: Optional[list] = None) -> StageRun:
     """Serial multi-scene conversion. Each scene gets its own
     UnitySceneConverter, output goes into <output>/<SceneName>/.
 
@@ -293,8 +322,14 @@ def run_scene_converter(scenes: list, output_dir: str, prefab_dirs: list,
     ``asset_stage`` is ``asset_stage_arguments(project, ...)``. With it the
     scenes' own objects (the ones that are not prefab instances) get their
     materials and models converted by one Stage 1 worker shared by the run;
-    without it they are placed without them."""
+    without it they are placed without them.
+
+    ``references`` is ``project_references.load_references(project)``. A
+    prefab a reference converted is placed from the reference, with its
+    entity map, in place of this project's own copy; a material it converted
+    is named by its hint (pack_references D.3, D.6)."""
     from platforms.unity.scene_converter import PrefabDatabase, UnitySceneConverter, prefab_key
+    from project_references import provided_prefabs
 
     log("\n" + "=" * 60)
     log("STARTING MULTI-SCENE CONVERSION")
@@ -330,6 +365,25 @@ def run_scene_converter(scenes: list, output_dir: str, prefab_dirs: list,
         elif stem and record.get("source_guid"):
             prefab_db.add_guid_mapping(record["source_guid"], stem)
 
+    # The prefabs the reference projects converted, found by guid where each
+    # reference wrote them, with its entity maps. Added after this project's
+    # own: a reference's prefab takes the place of a duplicate.
+    usable_references = [reference for reference in references or [] if reference.usable]
+    from_references = not_on_disk = 0
+    for guid, (reference, record) in provided_prefabs(usable_references).items():
+        converted = reference.converted_prefab(guid)
+        if converted is None or not converted.is_file():
+            not_on_disk += 1
+            continue
+        entity_maps_by_path[prefab_key(converted)] = record
+        prefab_db.add_converted_prefab(guid, converted)
+        from_references += 1
+    for reference in references or []:
+        log(f"Reference: {reference.summary()}")
+    if references:
+        log(f"Prefabs from references: {from_references}"
+            + (f" ({not_on_disk} recorded but not on disk)" if not_on_disk else ""))
+
     # One Stage 1 worker for the run, for what the scenes' own objects show.
     asset_processor = None
     if asset_stage:
@@ -352,6 +406,13 @@ def run_scene_converter(scenes: list, output_dir: str, prefab_dirs: list,
         "meshes":    dict(ap_outputs.get("meshes",    {})),
         "prefabs":   {g: r.get("source_path", "") for g, r in ap_prefabs.items()},
     }
+    # What the references converted, over this project's own; the first
+    # listed reference last, so it wins.
+    for reference in reversed(usable_references):
+        asset_index_for_scene["materials"].update(reference.materials)
+        asset_index_for_scene["meshes"].update(reference.meshes)
+        asset_index_for_scene["prefabs"].update(
+            {guid: record.get("source_path", "") for guid, record in reference.prefabs.items()})
 
     totals = {
         "scenes_converted":      0,
@@ -522,6 +583,13 @@ def input_hash_for(stage_key: str, project) -> str:
         "effective_source": source,
         "output_path":      (cfg.get("output_path") or "").strip(),
     }
+
+    # What the references converted is used by both stages. Only a project
+    # that has references carries the key, so the hash of every other
+    # project stays what it was.
+    if stage_key in ("asset_processor", "scene_converter") and getattr(project, "reference_projects", None):
+        from project_references import reference_fingerprint
+        payload["references"] = reference_fingerprint(project)
 
     if stage_key == "asset_processor":
         selected = sorted(cfg.get("selected_prefabs", []) or [])

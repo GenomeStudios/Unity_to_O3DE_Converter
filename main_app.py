@@ -18,8 +18,9 @@ import os
 import sys
 import traceback
 from pathlib import Path
+from typing import NamedTuple
 
-from PySide6.QtCore    import Qt, QThread, Signal, QObject, QTimer
+from PySide6.QtCore   import Qt, QThread, Signal, QObject, QTimer, QEvent
 from PySide6.QtGui     import QFont, QTextCursor, QAction, QDoubleValidator, QColor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
@@ -784,35 +785,6 @@ def _bound_list_height(list_widget, *, min_h: int = 120, max_h: int = 200):
     return list_widget
 
 
-def _list_action_block(list_widget, *buttons,
-                       min_h: int = 120, max_h: int = 200,
-                       button_gap: int = 12) -> QVBoxLayout:
-    """Compose a height-bounded scrollable list with a clearly separated
-    row of management buttons beneath it. `button_gap` is the vertical
-    distance between the list bottom and the button row top (default 12 px
-    so the buttons read as a distinct row, not stacked against the list).
-    Returns a QVBoxLayout to add into a section layout."""
-    _bound_list_height(list_widget, min_h=min_h, max_h=max_h)
-    lay = QVBoxLayout()
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(0)
-    lay.addWidget(list_widget)
-    lay.addSpacing(button_gap)
-    lay.addLayout(_hbox(*buttons, trailing_stretch=True))
-    return lay
-
-
-def _managed_list_section(title: str, list_widget, *buttons,
-                          min_h: int = 120, max_h: int = 200) -> QGroupBox:
-    """One-shot: a `_section_groupbox` containing a `_list_action_block`.
-    Use whenever you need a titled section with a scrollable list and a
-    row of management buttons. The list and buttons are visually separated
-    so the row doesn't look stacked against the list."""
-    box, lay = _section_groupbox(title)
-    lay.addLayout(_list_action_block(list_widget, *buttons, min_h=min_h, max_h=max_h))
-    return box
-
-
 def _fill_section(title: str, widget) -> QGroupBox:
     """A `_section_groupbox` containing a single widget that stretches to
     fill the section's vertical space. Use for logs and other content that
@@ -862,6 +834,259 @@ def scrub_scope_for(root_text: str, pattern: str) -> list:
         (p.relative_to(root) for p in root.rglob(pattern) if p.is_file()),
         key=lambda p: str(p).lower(),
     )
+
+
+# =============================================================================
+# MARK LIST
+#
+# The checklist a stage marks its inputs in: the prefabs, scenes and terrains
+# it converts. Many rows can be highlighted at once and checked or unchecked
+# together, and a filter field narrows the rows by text. The list owns the
+# marks: a tab gives it the rows and the marks they start with, and reads the
+# marks back whenever `marks_changed` fires.
+# =============================================================================
+
+class MarkRow(NamedTuple):
+    """One row of a `MarkList`.
+
+    ``key`` is what is marked, as the project saves it (a path); ``text`` is
+    what the row shows; ``tooltip`` is shown on hover; ``warning`` paints the
+    row as a mark that is no longer found; ``muted`` paints it grey, as a
+    row something else provides (a reference project's prefab)."""
+    key: str
+    text: str
+    tooltip: str = ""
+    warning: bool = False
+    muted: bool = False
+
+
+class MarkList(QWidget):
+    """A checklist of marks that takes a highlight of many rows.
+
+    The person can:
+      - highlight rows: click, Shift-click a range, Ctrl-click, Ctrl+A;
+      - check or uncheck every highlighted row at once: the buttons Check
+        Highlighted / Uncheck Highlighted, or Space (it unchecks them when
+        all are checked already, and checks them otherwise);
+      - type in the filter field: only the rows that hold every word typed
+        stay shown, case ignored (``OfficeAndPoliceStation/``,
+        ``props chair``); a row's key is searched as well as its text;
+      - Check All / Uncheck All: every row shown. With a filter typed they
+        act on what the filter shows, and say so ("Check All Shown").
+
+    A row's own check box still toggles that row alone.
+
+    ``set_rows`` fills the list without firing ``marks_changed``; every
+    action of the person that changes a mark fires it once. ``marks()`` is
+    the set of keys checked. A highlighted row the filter hides is left
+    alone by every action.
+    """
+
+    marks_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._marks: set = set()
+        self._setting_rows = False
+        self._build_ui()
+
+    # -------------------------------------------------------------------------
+    # CONSTRUCTION
+    # -------------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText(
+            "Filter: rows holding every word typed (e.g. OfficeAndPoliceStation/)")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._apply_filter)
+
+        self.count_label = QLabel("")
+        self.count_label.setStyleSheet("color: #6c7086; font-size: 9pt;")
+
+        self.list = QListWidget()
+        self.list.setSelectionMode(QListWidget.ExtendedSelection)
+        self.list.setToolTip(
+            "Click, Shift-click or Ctrl-click to highlight rows, Ctrl+A for "
+            "all. Space or the buttons below check or uncheck every "
+            "highlighted row.")
+        self.list.itemChanged.connect(self._on_item_changed)
+        self.list.itemSelectionChanged.connect(self._refresh_counts)
+        self.list.installEventFilter(self)
+
+        self.check_highlighted_btn = QPushButton("Check Highlighted")
+        self.uncheck_highlighted_btn = QPushButton("Uncheck Highlighted")
+        self.check_all_btn = QPushButton("Check All")
+        self.uncheck_all_btn = QPushButton("Uncheck All")
+        self.check_highlighted_btn.clicked.connect(lambda: self.check_highlighted(True))
+        self.uncheck_highlighted_btn.clicked.connect(lambda: self.check_highlighted(False))
+        self.check_all_btn.clicked.connect(lambda: self.check_shown(True))
+        self.uncheck_all_btn.clicked.connect(lambda: self.check_shown(False))
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        filter_row.addWidget(self.filter_edit, 1)
+        filter_row.addWidget(self.count_label)
+        lay.addLayout(filter_row)
+        lay.addWidget(self.list)
+        lay.addLayout(_hbox(self.check_highlighted_btn, self.uncheck_highlighted_btn,
+                            self.check_all_btn, self.uncheck_all_btn,
+                            trailing_stretch=True))
+        self._refresh_counts()
+
+    # -------------------------------------------------------------------------
+    # ROWS AND MARKS
+    # -------------------------------------------------------------------------
+
+    def set_rows(self, rows, marks) -> None:
+        """Fill the list with ``rows`` (``MarkRow``s), checking those whose
+        key is in ``marks``. The filter typed stays applied. Fires nothing."""
+        self._marks = set(marks)
+        self._setting_rows = True
+        try:
+            self.list.clear()
+            for row in rows:
+                item = QListWidgetItem(row.text)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setData(Qt.UserRole, row.key)
+                item.setCheckState(Qt.Checked if row.key in self._marks else Qt.Unchecked)
+                if row.tooltip:
+                    item.setToolTip(row.tooltip)
+                if row.warning:
+                    item.setForeground(Qt.darkYellow)
+                elif row.muted:
+                    item.setForeground(QColor("#7f849c"))
+                self.list.addItem(item)
+        finally:
+            self._setting_rows = False
+        self._apply_filter()
+
+    def marks(self) -> set:
+        """The keys checked."""
+        return set(self._marks)
+
+    def shown_items(self) -> list:
+        """The rows the filter shows."""
+        return [self.list.item(i) for i in range(self.list.count())
+                if not self.list.item(i).isHidden()]
+
+    def highlighted_items(self) -> list:
+        """The rows highlighted and shown."""
+        return [item for item in self.list.selectedItems() if not item.isHidden()]
+
+    # -------------------------------------------------------------------------
+    # ACTIONS
+    # -------------------------------------------------------------------------
+
+    def check_highlighted(self, checked: bool) -> None:
+        """Check (or uncheck) every highlighted row."""
+        self._set_checked(self.highlighted_items(), checked)
+
+    def check_shown(self, checked: bool) -> None:
+        """Check (or uncheck) every row the filter shows."""
+        self._set_checked(self.shown_items(), checked)
+
+    def check_keys(self, keys, checked: bool) -> None:
+        """Check (or uncheck) the rows of ``keys``, shown or not."""
+        keys = set(keys)
+        self._set_checked([self.list.item(i) for i in range(self.list.count())
+                           if self.list.item(i).data(Qt.UserRole) in keys], checked)
+
+    def toggle_highlighted(self) -> None:
+        """What Space does: uncheck the highlighted rows when all of them are
+        checked, check them all otherwise."""
+        items = self.highlighted_items()
+        if items:
+            all_checked = all(item.checkState() == Qt.Checked for item in items)
+            self._set_checked(items, not all_checked)
+
+    def _set_checked(self, items, checked: bool) -> None:
+        """Set the check of ``items`` and their marks; fire ``marks_changed``
+        once when a mark changed."""
+        before = set(self._marks)
+        state = Qt.Checked if checked else Qt.Unchecked
+        self._setting_rows = True
+        try:
+            for item in items:
+                item.setCheckState(state)
+                key = item.data(Qt.UserRole)
+                if key and checked:
+                    self._marks.add(key)
+                elif key:
+                    self._marks.discard(key)
+        finally:
+            self._setting_rows = False
+        self._refresh_counts()
+        if self._marks != before:
+            self.marks_changed.emit()
+
+    # -------------------------------------------------------------------------
+    # EVENTS
+    # -------------------------------------------------------------------------
+
+    def eventFilter(self, obj, event) -> bool:
+        """Space on the list checks or unchecks the whole highlight, not only
+        the row under the cursor (Qt's own Space)."""
+        if (obj is self.list and event.type() == QEvent.KeyPress
+                and event.key() == Qt.Key_Space and self.highlighted_items()):
+            self.toggle_highlighted()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _on_item_changed(self, item) -> None:
+        """A row's own check box was clicked."""
+        if self._setting_rows:
+            return
+        key = item.data(Qt.UserRole)
+        if not key:
+            return
+        if item.checkState() == Qt.Checked:
+            self._marks.add(key)
+        else:
+            self._marks.discard(key)
+        self._refresh_counts()
+        self.marks_changed.emit()
+
+    def _apply_filter(self) -> None:
+        """Hide the rows that do not hold every word of the filter."""
+        words = self.filter_edit.text().lower().split()
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            haystack = f"{item.text()}\n{item.data(Qt.UserRole) or ''}".lower()
+            item.setHidden(not all(word in haystack for word in words))
+        suffix = " Shown" if words else ""
+        self.check_all_btn.setText(f"Check All{suffix}")
+        self.uncheck_all_btn.setText(f"Uncheck All{suffix}")
+        self._refresh_counts()
+
+    def _refresh_counts(self) -> None:
+        """The line beside the filter: checked, shown, highlighted."""
+        total = self.list.count()
+        shown = len(self.shown_items())
+        parts = [f"{len(self._marks)} checked of {total}"]
+        if shown != total:
+            parts.append(f"{shown} shown")
+        highlighted = len(self.highlighted_items())
+        if highlighted:
+            parts.append(f"{highlighted} highlighted")
+        self.count_label.setText("  ·  ".join(parts))
+
+
+def _mark_list_section(title: str, mark_list: "MarkList", *buttons,
+                       min_h: int = 120, max_h: int = 200) -> QGroupBox:
+    """A titled section holding a `MarkList` (its list bounded to
+    [min_h, max_h] pixels) and, below it, a row of the tab's own buttons
+    (Refresh, Clear Missing, Scan, ...)."""
+    _bound_list_height(mark_list.list, min_h=min_h, max_h=max_h)
+    box, lay = _section_groupbox(title)
+    lay.addWidget(mark_list)
+    if buttons:
+        lay.addSpacing(6)
+        lay.addLayout(_hbox(*buttons, trailing_stretch=True))
+    return box
 
 
 # =============================================================================
@@ -1261,6 +1486,28 @@ class ProjectHeaderBanner(QFrame):
         self._o3de_root_status = QLabel("")
         self._o3de_root_status.setStyleSheet("color: #6c7086; font-size: 9pt;")
 
+        # Reference projects — other conversion projects whose converted
+        # assets this one uses instead of converting them again.
+        self._references_list = QListWidget()
+        self._references_list.setSelectionMode(QListWidget.ExtendedSelection)
+        _bound_list_height(self._references_list, min_h=48, max_h=96)
+        self._references_list.setToolTip(
+            "Other conversion projects (.u2oproj.json) that converted assets "
+            "into the same O3DE project. A prefab or material they converted is "
+            "used from them and not converted again here. The first listed "
+            "provides a prefab two of them converted.")
+        add_reference_btn = QPushButton("Add…")
+        remove_reference_btn = QPushButton("Remove")
+        add_reference_btn.clicked.connect(self._add_reference_project)
+        remove_reference_btn.clicked.connect(self._remove_reference_projects)
+        references_wrap = QWidget()
+        references_lay = QVBoxLayout(references_wrap)
+        references_lay.setContentsMargins(0, 0, 0, 0)
+        references_lay.setSpacing(4)
+        references_lay.addWidget(self._references_list)
+        references_lay.addLayout(_hbox(add_reference_btn, remove_reference_btn,
+                                       trailing_stretch=True))
+
         self._notes_edit = _NotesEdit()
         self._notes_edit.setPlaceholderText("Free-form notes about this conversion project…")
         self._notes_edit.setMaximumHeight(80)
@@ -1278,6 +1525,7 @@ class ProjectHeaderBanner(QFrame):
         form.addRow("",             self._scope_root_status)
         form.addRow("Target O3DE Project:", o3de_wrap)
         form.addRow("",             self._o3de_root_status)
+        form.addRow("Reference Projects:", references_wrap)
         form.addRow("Notes:",       self._notes_edit)
         form.addRow("Created:",     self._created_lbl)
         form.addRow("Modified:",    self._modified_lbl)
@@ -1423,6 +1671,7 @@ class ProjectHeaderBanner(QFrame):
                 self._refresh_scope_root_status(project)
                 self._o3de_root_edit.setText(str(project.o3de_project_root) if project.o3de_project_root else "")
                 self._refresh_o3de_root_status(project)
+                self._refresh_references_list(project)
                 self._notes_edit.setPlainText(project.notes)
                 self._created_lbl.setText(project.created or "—")
                 self._modified_lbl.setText(project.modified or "—")
@@ -1614,6 +1863,62 @@ class ProjectHeaderBanner(QFrame):
         if new_root == proj.o3de_project_root: return
         proj.set_o3de_project_root(new_root)
         self._refresh_o3de_root_status(proj)
+        pm.commit_metadata()
+
+    # ── Reference projects ──────────────────────────────────────────────────
+
+    def _refresh_references_list(self, project) -> None:
+        """One row per reference project: its name, what it converted and
+        when, or why it cannot be used (red)."""
+        from project_references import load_references
+        self._references_list.clear()
+        for reference in load_references(project):
+            item = QListWidgetItem(reference.summary())
+            item.setData(Qt.UserRole, reference.listed)
+            tip = [f"Listed as: {reference.listed}"]
+            if reference.path is not None:
+                tip.append(f"File: {reference.path}")
+            if reference.asset_output is not None:
+                tip.append(f"Assets in: {reference.asset_output}")
+            item.setToolTip("\n".join(tip))
+            if reference.problem:
+                item.setForeground(QColor("#f38ba8"))
+            elif reference.note:
+                item.setForeground(QColor("#f9e2af"))
+            self._references_list.addItem(item)
+
+    def _add_reference_project(self) -> None:
+        """Pick a conversion project file and list it as a reference."""
+        from project_references import listed_path_for
+        pm = project_manager()
+        proj = pm.current()
+        if proj is None:
+            return
+        start = str(Path(proj.path).parent) if proj.path else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Add reference project", start,
+            f"Conversion projects (*{PROJECT_FILE_EXT});;All files (*)")
+        if not chosen:
+            return
+        listed = listed_path_for(proj, Path(chosen))
+        if listed in proj.reference_projects:
+            return
+        proj.set_reference_projects(proj.reference_projects + [listed])
+        self._refresh_references_list(proj)
+        pm.commit_metadata()
+
+    def _remove_reference_projects(self) -> None:
+        """Take the highlighted references off the list."""
+        pm = project_manager()
+        proj = pm.current()
+        if proj is None:
+            return
+        removed = {item.data(Qt.UserRole) for item in self._references_list.selectedItems()}
+        if not removed:
+            return
+        proj.set_reference_projects([listed for listed in proj.reference_projects
+                                     if listed not in removed])
+        self._refresh_references_list(proj)
         pm.commit_metadata()
 
     def _browse_o3de_root(self) -> None:
@@ -3075,20 +3380,23 @@ class PrefabProcessorTab(QWidget):
         root.addWidget(src_box)
 
         # ── Prefabs to Convert (F-4 scrubbed checklist) ─────────────────
-        self._prefab_list = QListWidget()
-        self._prefab_list.itemChanged.connect(self._on_prefab_item_changed)
-        refresh_btn         = QPushButton("Refresh from Scope")
-        select_all_btn      = QPushButton("Select All")
-        clear_selection_btn = QPushButton("Clear Selection")
-        clear_missing_btn   = QPushButton("Clear Missing")
+        self._prefab_marks = MarkList()
+        self._prefab_marks.marks_changed.connect(self._on_prefab_marks_changed)
+        self._provided_prefab_keys: set = set()   # rows a reference project provides
+        refresh_btn       = QPushButton("Refresh from Scope")
+        clear_missing_btn = QPushButton("Clear Missing")
+        self._uncheck_provided_btn = QPushButton("Uncheck Provided by References")
+        self._uncheck_provided_btn.setToolTip(
+            "Uncheck every prefab a reference project already converted. Those "
+            "are not converted here even when checked: the reference's prefab "
+            "takes their place.")
         refresh_btn.clicked.connect(self._refresh_prefab_list)
-        select_all_btn.clicked.connect(self._select_all_prefabs)
-        clear_selection_btn.clicked.connect(self._clear_prefab_selection)
         clear_missing_btn.clicked.connect(self._clear_missing_prefabs)
-        root.addWidget(_managed_list_section(
-            "Prefabs to Convert", self._prefab_list,
-            refresh_btn, select_all_btn, clear_selection_btn, clear_missing_btn,
-            min_h=140, max_h=220,
+        self._uncheck_provided_btn.clicked.connect(self._uncheck_provided_prefabs)
+        root.addWidget(_mark_list_section(
+            "Prefabs to Convert", self._prefab_marks,
+            refresh_btn, clear_missing_btn, self._uncheck_provided_btn,
+            min_h=220, max_h=360,
         ))
         # Cross-stage usage summary (referenced meshes / materials)
         self._usage_label = QLabel("")
@@ -3268,73 +3576,59 @@ class PrefabProcessorTab(QWidget):
 
     def _refresh_prefab_list(self) -> None:
         """Re-walk effective_source for *.prefab and rebuild the checklist,
-        preserving the persisted selection. Previously-selected prefabs
-        that no longer resolve appear at the bottom with a ⚠ glyph."""
-        self._suppress_prefab_signals = True
-        try:
-            self._prefab_list.clear()
-            root_text = self._effective_source_text()
-            scrubbed = scrub_scope_for(root_text, "*.prefab")
-            scrubbed_strs = {str(p).replace("\\", "/") for p in scrubbed}
+        preserving the persisted marks. Previously-marked prefabs that no
+        longer resolve appear at the bottom with a ⚠ glyph. A prefab a
+        reference project converted shows grey, with the reference's name."""
+        root_text = self._effective_source_text()
+        scrubbed = [str(p).replace("\\", "/") for p in scrub_scope_for(root_text, "*.prefab")]
+        provided = self._provided_by_references(root_text, scrubbed)
+        self._provided_prefab_keys = set(provided)
+        rows = []
+        for rel in scrubbed:
+            if rel in provided:
+                reference, record = provided[rel]
+                rows.append(MarkRow(
+                    rel, f"{rel}    ← {reference.name}",
+                    tooltip=(f"Provided by the reference project '{reference.name}' "
+                             f"({reference.listed}): converted there into "
+                             f"{record.get('output_path', '?')}. Not converted here, "
+                             f"even when checked."),
+                    muted=True))
+            else:
+                rows.append(MarkRow(rel, rel))
+        for rel in sorted(self._selected_prefabs - set(scrubbed)):
+            rows.append(MarkRow(
+                rel, f"⚠ {rel}  (missing from scope)",
+                tooltip=("This prefab was marked previously but is not under the "
+                         "current effective source. Click 'Clear Missing' to drop it."),
+                warning=True))
+        self._prefab_marks.set_rows(rows, self._selected_prefabs)
+        self._uncheck_provided_btn.setEnabled(bool(self._provided_prefab_keys))
 
-            for rel in scrubbed:
-                rel_str = str(rel).replace("\\", "/")
-                item = QListWidgetItem(rel_str)
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                state = Qt.Checked if rel_str in self._selected_prefabs else Qt.Unchecked
-                item.setCheckState(state)
-                item.setData(Qt.UserRole, rel_str)
-                self._prefab_list.addItem(item)
+    @staticmethod
+    def _provided_by_references(root_text: str, scrubbed: list) -> dict:
+        """{row key: (reference, prefab record)} for the scrubbed prefabs a
+        reference project of the current project converted, matched by the
+        guid of each prefab's ``.meta``."""
+        from project_references import load_references, meta_guid, provided_prefabs
+        provided = provided_prefabs(load_references(project_manager().current()))
+        if not provided or not root_text:
+            return {}
+        found = {}
+        for rel in scrubbed:
+            guid = meta_guid(Path(root_text) / rel)
+            if guid in provided:
+                found[rel] = provided[guid]
+        return found
 
-            missing = sorted(self._selected_prefabs - scrubbed_strs)
-            for rel_str in missing:
-                item = QListWidgetItem(f"⚠ {rel_str}  (missing from scope)")
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                item.setCheckState(Qt.Checked)
-                item.setData(Qt.UserRole, rel_str)
-                item.setForeground(Qt.darkYellow)
-                item.setToolTip(
-                    "This prefab was selected previously but is not under the "
-                    "current effective source. Click 'Clear Missing' to drop it."
-                )
-                self._prefab_list.addItem(item)
-        finally:
-            self._suppress_prefab_signals = False
-
-    def _on_prefab_item_changed(self, item) -> None:
-        if self._suppress_prefab_signals:
-            return
-        rel = item.data(Qt.UserRole)
-        if not rel:
-            return
-        if item.checkState() == Qt.Checked:
-            self._selected_prefabs.add(rel)
-        else:
-            self._selected_prefabs.discard(rel)
+    def _on_prefab_marks_changed(self) -> None:
+        """The person checked or unchecked prefabs: save the marks."""
+        self._selected_prefabs = self._prefab_marks.marks()
         self._save_settings()
 
-    def _select_all_prefabs(self) -> None:
-        self._suppress_prefab_signals = True
-        try:
-            for i in range(self._prefab_list.count()):
-                item = self._prefab_list.item(i)
-                item.setCheckState(Qt.Checked)
-                rel = item.data(Qt.UserRole)
-                if rel:
-                    self._selected_prefabs.add(rel)
-        finally:
-            self._suppress_prefab_signals = False
-        self._save_settings()
-
-    def _clear_prefab_selection(self) -> None:
-        self._suppress_prefab_signals = True
-        try:
-            for i in range(self._prefab_list.count()):
-                self._prefab_list.item(i).setCheckState(Qt.Unchecked)
-            self._selected_prefabs.clear()
-        finally:
-            self._suppress_prefab_signals = False
-        self._save_settings()
+    def _uncheck_provided_prefabs(self) -> None:
+        """Uncheck every prefab a reference project provides."""
+        self._prefab_marks.check_keys(self._provided_prefab_keys, False)
 
     def _clear_missing_prefabs(self) -> None:
         root_text = self._effective_source_text()
@@ -3514,11 +3808,14 @@ class PrefabProcessorTab(QWidget):
         strip_lods        = (bool(proj.stage_settings("asset_processor").get("strip_lods", True))
                               if proj else True)
         from stage_runner import asset_stage_options
+        from project_references import load_references
         options           = asset_stage_options(proj.stage_settings("asset_processor") if proj else {})
+        references        = load_references(proj)
 
         self._worker = WorkerThread(
             self._do_processing, source, output, resolved,
             material_settings, mesh_settings, collision_settings, strip_lods, options,
+            references,
         )
         self._worker.emitter.message.connect(self._log)
         self._worker.finished.connect(self._on_finished)
@@ -3530,6 +3827,7 @@ class PrefabProcessorTab(QWidget):
                        collision_settings: dict,
                        strip_lods: bool,
                        options: dict,
+                       references: list,
                        log) -> str:
         # The run itself lives in `stage_runner`, shared with
         # `converter_cli.py`; this tab only stores its bookkeeping.
@@ -3544,6 +3842,7 @@ class PrefabProcessorTab(QWidget):
             convert_smoothness_to_roughness=get_config()["convert_smoothness_to_roughness"],
             log=log,
             options=options,
+            references=references,
         )
         pm = project_manager()
         store_run(pm, pm.current(), run, input_hash_for(self.STAGE_KEY, pm.current()))
@@ -3574,7 +3873,6 @@ class SceneConverterTab(QWidget):
         self._worker: WorkerThread = None
         self._prefab_dirs: list = []          # legacy; UI removed in F-4
         self._selected_scenes: set = set()    # relative paths under effective_source
-        self._suppress_scene_signals = False  # block itemChanged during apply
         self._last_run_totals: dict = {}
         self._build_ui()
         pm = project_manager()
@@ -3613,19 +3911,15 @@ class SceneConverterTab(QWidget):
         root.addWidget(src_box)
 
         # ── Scenes to Convert ───────────────────────────────────────────
-        self._scene_list = QListWidget()
-        self._scene_list.itemChanged.connect(self._on_scene_item_changed)
-        refresh_btn         = QPushButton("Refresh from Scope")
-        select_all_btn      = QPushButton("Select All")
-        clear_selection_btn = QPushButton("Clear Selection")
-        clear_missing_btn   = QPushButton("Clear Missing")
+        self._scene_marks = MarkList()
+        self._scene_marks.marks_changed.connect(self._on_scene_marks_changed)
+        refresh_btn       = QPushButton("Refresh from Scope")
+        clear_missing_btn = QPushButton("Clear Missing")
         refresh_btn.clicked.connect(self._refresh_scene_list)
-        select_all_btn.clicked.connect(self._select_all_scenes)
-        clear_selection_btn.clicked.connect(self._clear_scene_selection)
         clear_missing_btn.clicked.connect(self._clear_missing_scenes)
-        root.addWidget(_managed_list_section(
-            "Scenes to Convert", self._scene_list,
-            refresh_btn, select_all_btn, clear_selection_btn, clear_missing_btn,
+        root.addWidget(_mark_list_section(
+            "Scenes to Convert", self._scene_marks,
+            refresh_btn, clear_missing_btn,
             min_h=120, max_h=220,
         ))
 
@@ -3763,74 +4057,22 @@ class SceneConverterTab(QWidget):
 
     def _refresh_scene_list(self) -> None:
         """Re-walk the effective_source for *.unity and rebuild the list,
-        preserving the persisted check state. Missing previously-selected
-        scenes appear at the bottom with a ⚠ glyph."""
-        self._suppress_scene_signals = True
-        try:
-            self._scene_list.clear()
-            root_text = self._effective_source_text()
-            scrubbed = scrub_scope_for(root_text, "*.unity")
-            scrubbed_strs = {str(p).replace("\\", "/") for p in scrubbed}
+        preserving the persisted marks. Missing previously-marked scenes
+        appear at the bottom with a ⚠ glyph."""
+        scrubbed = [str(p).replace("\\", "/")
+                    for p in scrub_scope_for(self._effective_source_text(), "*.unity")]
+        rows = [MarkRow(rel, rel) for rel in scrubbed]
+        for rel in sorted(self._selected_scenes - set(scrubbed)):
+            rows.append(MarkRow(
+                rel, f"⚠ {rel}  (missing from scope)",
+                tooltip=("This scene was marked previously but is not under the "
+                         "current effective source. Click 'Clear Missing' to drop it."),
+                warning=True))
+        self._scene_marks.set_rows(rows, self._selected_scenes)
 
-            # Present scrubbed scenes first, in path order.
-            for rel in scrubbed:
-                rel_str = str(rel).replace("\\", "/")
-                item = QListWidgetItem(rel_str)
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                state = Qt.Checked if rel_str in self._selected_scenes else Qt.Unchecked
-                item.setCheckState(state)
-                item.setData(Qt.UserRole, rel_str)
-                self._scene_list.addItem(item)
-
-            # Then any persisted selections that no longer resolve.
-            missing = sorted(self._selected_scenes - scrubbed_strs)
-            for rel_str in missing:
-                item = QListWidgetItem(f"⚠ {rel_str}  (missing from scope)")
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                item.setCheckState(Qt.Checked)
-                item.setData(Qt.UserRole, rel_str)
-                item.setForeground(Qt.darkYellow)
-                item.setToolTip(
-                    "This scene was selected previously but is not under the "
-                    "current effective source. Click 'Clear Missing' to drop it."
-                )
-                self._scene_list.addItem(item)
-        finally:
-            self._suppress_scene_signals = False
-
-    def _on_scene_item_changed(self, item) -> None:
-        if self._suppress_scene_signals:
-            return
-        rel = item.data(Qt.UserRole)
-        if not rel:
-            return
-        if item.checkState() == Qt.Checked:
-            self._selected_scenes.add(rel)
-        else:
-            self._selected_scenes.discard(rel)
-        self._save_settings()
-
-    def _select_all_scenes(self) -> None:
-        self._suppress_scene_signals = True
-        try:
-            for i in range(self._scene_list.count()):
-                item = self._scene_list.item(i)
-                item.setCheckState(Qt.Checked)
-                rel = item.data(Qt.UserRole)
-                if rel:
-                    self._selected_scenes.add(rel)
-        finally:
-            self._suppress_scene_signals = False
-        self._save_settings()
-
-    def _clear_scene_selection(self) -> None:
-        self._suppress_scene_signals = True
-        try:
-            for i in range(self._scene_list.count()):
-                self._scene_list.item(i).setCheckState(Qt.Unchecked)
-            self._selected_scenes.clear()
-        finally:
-            self._suppress_scene_signals = False
+    def _on_scene_marks_changed(self) -> None:
+        """The person checked or unchecked scenes: save the marks."""
+        self._selected_scenes = self._scene_marks.marks()
         self._save_settings()
 
     def _clear_missing_scenes(self) -> None:
@@ -3855,20 +4097,28 @@ class SceneConverterTab(QWidget):
         outputs = project.outputs.get("asset_processor", {})
         prefab_records = outputs.get("prefabs", {})
         sel_count = len(project.stage_settings("asset_processor").get("selected_prefabs", []) or [])
+        from project_references import load_references, provided_prefabs
+        provided = provided_prefabs(load_references(project))
+        from_references = (f" Plus {len(provided)} prefab(s) from reference projects."
+                           if provided else "")
         if prefab_records:
             self._project_prefabs_label.setText(
                 f"{len(prefab_records)} prefab(s) available from the last Prefab Processor "
                 f"run. Selected scenes will resolve references against these. "
-                f"({sel_count} prefab(s) currently marked for processing.)"
+                f"({sel_count} prefab(s) currently marked for processing.){from_references}"
             )
             self._project_prefabs_label.setStyleSheet("color: #a6e3a1; font-size: 9pt;")
         elif sel_count > 0:
             self._project_prefabs_label.setText(
                 f"{sel_count} prefab(s) selected in the Prefab Processor tab, but the "
                 f"prefab run hasn't completed yet — scene references won't resolve "
-                f"until you Process Assets first."
+                f"until you Process Assets first.{from_references}"
             )
             self._project_prefabs_label.setStyleSheet("color: #f9e2af; font-size: 9pt;")
+        elif provided:
+            self._project_prefabs_label.setText(
+                f"No prefabs of this project's own yet.{from_references}")
+            self._project_prefabs_label.setStyleSheet("color: #a6e3a1; font-size: 9pt;")
         else:
             self._project_prefabs_label.setText(
                 "No prefabs available yet. Open the Prefab Processor tab to mark "
@@ -4060,6 +4310,7 @@ class SceneConverterTab(QWidget):
         UnitySceneConverter, output goes into <output>/<SceneName>/."""
         # The run itself lives in `stage_runner`, shared with
         # `converter_cli.py`; this tab only stores its bookkeeping.
+        from project_references import load_references
         from stage_runner import asset_stage_arguments, run_scene_converter, store_run
 
         pm = project_manager()
@@ -4069,8 +4320,9 @@ class SceneConverterTab(QWidget):
         # way Stage 1 converts a prefab's.
         asset_stage = (asset_stage_arguments(proj, get_config()["convert_smoothness_to_roughness"])
                        if proj else None)
+        # The prefabs and materials the reference projects converted.
         run = run_scene_converter(scenes, output_dir, prefab_dirs, ap_outputs, log,
-                                  asset_stage=asset_stage)
+                                  asset_stage=asset_stage, references=load_references(proj))
         store_run(pm, pm.current(), run, input_hash_for(self.STAGE_KEY, pm.current()))
         self._last_run_totals = run.totals
         return run.summary
@@ -6797,7 +7049,6 @@ class TerrainTab(QWidget):
         super().__init__()
         self._worker: WorkerThread = None
         self._selected_terrains: set = set()   # absolute paths to TerrainData .asset
-        self._suppress_terrain_signals = False
         self._build_ui()
         pm = project_manager()
         pm.project_changed.connect(self.apply_project)
@@ -6850,15 +7101,13 @@ class TerrainTab(QWidget):
         root.addWidget(out_box)
 
         # ── Detected Unity Terrains ─────────────────────────────────────
-        self._terrain_list = QListWidget()
-        self._terrain_list.itemChanged.connect(self._on_terrain_item_changed)
-        scan_btn  = QPushButton("Scan for Terrains")
-        clear_btn = QPushButton("Clear Selection")
+        self._terrain_marks = MarkList()
+        self._terrain_marks.marks_changed.connect(self._on_terrain_marks_changed)
+        scan_btn = QPushButton("Scan for Terrains")
         scan_btn.clicked.connect(self._scan_terrains)
-        clear_btn.clicked.connect(self._clear_terrain_selection)
-        root.addWidget(_managed_list_section(
-            "Detected Unity Terrains  (TerrainData .asset)", self._terrain_list,
-            scan_btn, clear_btn,
+        root.addWidget(_mark_list_section(
+            "Detected Unity Terrains  (TerrainData .asset)", self._terrain_marks,
+            scan_btn,
             min_h=110, max_h=190,
         ))
 
@@ -7024,42 +7273,15 @@ class TerrainTab(QWidget):
         self._save_settings()
 
     def _rebuild_terrain_list(self, paths: set) -> None:
-        """Populate the checkable terrain list from ``paths`` (absolute strings).
-        Items in ``_selected_terrains`` are checked."""
-        self._suppress_terrain_signals = True
-        try:
-            self._terrain_list.clear()
-            for path in sorted(paths | self._selected_terrains):
-                item = QListWidgetItem(Path(path).name)
-                item.setData(Qt.UserRole, path)
-                item.setToolTip(path)
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                item.setCheckState(
-                    Qt.Checked if path in self._selected_terrains else Qt.Unchecked)
-                self._terrain_list.addItem(item)
-        finally:
-            self._suppress_terrain_signals = False
+        """Populate the terrain checklist from ``paths`` (absolute strings),
+        plus the marked terrains. Marked ones are checked."""
+        rows = [MarkRow(path, Path(path).name, tooltip=path)
+                for path in sorted(paths | self._selected_terrains)]
+        self._terrain_marks.set_rows(rows, self._selected_terrains)
 
-    def _on_terrain_item_changed(self, item) -> None:
-        if self._suppress_terrain_signals:
-            return
-        path = item.data(Qt.UserRole)
-        if not path:
-            return
-        if item.checkState() == Qt.Checked:
-            self._selected_terrains.add(path)
-        else:
-            self._selected_terrains.discard(path)
-        self._save_settings()
-
-    def _clear_terrain_selection(self) -> None:
-        self._suppress_terrain_signals = True
-        try:
-            for i in range(self._terrain_list.count()):
-                self._terrain_list.item(i).setCheckState(Qt.Unchecked)
-        finally:
-            self._suppress_terrain_signals = False
-        self._selected_terrains.clear()
+    def _on_terrain_marks_changed(self) -> None:
+        """The person checked or unchecked terrains: save the marks."""
+        self._selected_terrains = self._terrain_marks.marks()
         self._save_settings()
 
     # -------------------------------------------------------------------------

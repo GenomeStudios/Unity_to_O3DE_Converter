@@ -137,6 +137,16 @@ def command_describe(arguments) -> int:
     print(f"O3DE    : {project.o3de_project_root}")
     print(f"Global  : {json.dumps(global_config())}")
 
+    # ----- Reference projects ------------------------------------------------
+    from project_references import load_references
+    references = load_references(project)
+    print(f"\n=== Reference projects ({len(references)}) ===")
+    for reference in references:
+        print(f"  {reference.listed}")
+        print(f"    {reference.summary()}")
+        if reference.asset_output is not None:
+            print(f"    output: {reference.asset_output}")
+
     # ----- Stage settings ----------------------------------------------------
     for stage_key in sorted(project.stages):
         settings = copy.deepcopy(project.stages[stage_key])
@@ -249,7 +259,12 @@ def command_run(arguments) -> int:
     if arguments.project_out:
         out_file = Path(arguments.project_out)
         out_file.parent.mkdir(parents=True, exist_ok=True)
-        out_file.write_text(json.dumps(project.to_json(), indent=2), encoding="utf-8")
+        # The copy lives in another folder: its references are written
+        # absolute, so they still lead to the referenced projects.
+        from project_references import absolute_reference_paths
+        data = project.to_json()
+        data["reference_projects"] = absolute_reference_paths(project)
+        out_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
         print(f"[run] project with this run's bookkeeping: {out_file}")
 
     return EXIT_OK if errors == 0 else EXIT_FAILED
@@ -261,6 +276,7 @@ def _seeded_uuid4() -> uuid.UUID:
 
 
 def _run_stage_1(project, arguments, log: Callable, trace, run_asset_processor, _unused):
+    from project_references import load_references
     from stage_runner import asset_stage_options
 
     settings = project.stage_settings("asset_processor")
@@ -286,6 +302,7 @@ def _run_stage_1(project, arguments, log: Callable, trace, run_asset_processor, 
         convert_smoothness_to_roughness=global_config()["convert_smoothness_to_roughness"],
         log=log, trace=trace,
         options=asset_stage_options(settings),
+        references=load_references(project),
     )
 
 
@@ -298,14 +315,17 @@ def _run_stage_2(project, arguments, log: Callable, trace, _unused, run_scene_co
     if not scenes:
         raise Refused("scene_converter: no marked scene exists on disk.")
 
-    # Converted prefabs are looked up where Stage 1 wrote them.
+    # Converted prefabs are looked up where Stage 1 wrote them, and where the
+    # reference projects wrote theirs.
+    from project_references import load_references
     from stage_runner import asset_stage_arguments, converted_prefab_dirs
     prefab_dirs = converted_prefab_dirs(project)
     prefab_dirs += [d for d in settings.get("prefab_dirs", []) if d and d not in prefab_dirs]
 
     return run_scene_converter(
         scenes, output, prefab_dirs, project.outputs.get("asset_processor", {}), log, trace,
-        asset_stage=asset_stage_arguments(project, global_config()["convert_smoothness_to_roughness"]))
+        asset_stage=asset_stage_arguments(project, global_config()["convert_smoothness_to_roughness"]),
+        references=load_references(project))
 
 
 # =============================================================================

@@ -174,6 +174,40 @@ def check_environment(project, deps_present: bool = True) -> List[PreflightItem]
     return out
 
 
+def check_references(project) -> List[PreflightItem]:
+    """Reference projects (pack_references). Red for a reference that cannot
+    be used: missing, unreadable, the project itself, another source engine,
+    or converting into another O3DE project. Yellow for one that converted
+    nothing yet. Nothing at all for a project without references."""
+    out: List[PreflightItem] = []
+    cat = "references"
+    if project is None or not getattr(project, "reference_projects", None):
+        return out
+    from project_references import load_references
+    for reference in load_references(project):
+        if reference.problem:
+            out.append(PreflightItem(
+                category=cat, severity="red",
+                title=f"Reference cannot be used: {reference.name or reference.listed}",
+                detail=reference.problem,
+                fix_hint="Edit the project header and fix or remove the reference.",
+            ))
+        elif reference.note:
+            out.append(PreflightItem(
+                category=cat, severity="yellow",
+                title=f"Reference {reference.name}: {reference.note}",
+                detail=str(reference.path),
+                fix_hint="Convert the referenced project first.",
+            ))
+        else:
+            out.append(PreflightItem(
+                category=cat, severity="green",
+                title=f"Reference {reference.name}",
+                detail=reference.summary(),
+            ))
+    return out
+
+
 def check_asset_processor(project) -> List[PreflightItem]:
     """Prefab Processor stage. Needs ≥1 prefab marked and an output_path."""
     out: List[PreflightItem] = []
@@ -404,6 +438,7 @@ CHECK_REGISTRY: List[Callable[..., List[PreflightItem]]] = [
     # Order is the order the panel renders. Environment first because its
     # red blocks (no scope, no deps) are foundational.
     check_environment,
+    check_references,
     check_asset_processor,
     check_scene_converter,
     check_material_processor,
@@ -442,6 +477,7 @@ def run_preflight(project, deps_present: bool = True) -> PreflightReport:
 
 CATEGORY_LABELS: Dict[str, str] = {
     "environment":        "Environment",
+    "references":         "Reference Projects",
     "asset_processor":    "Asset Processor",
     "scene_converter":    "Scene Converter",
     "material_processor": "Material Processor",
