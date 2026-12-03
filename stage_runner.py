@@ -96,6 +96,7 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
         strip_lods=strip_lods,
         options=options,
         trace=trace,
+        references=references,
     )
 
     # A prefab a reference project converted is not converted again: the
@@ -400,6 +401,7 @@ def run_scene_converter(scenes: list, output_dir: str, prefab_dirs: list,
             options=asset_stage.get("options"),
             state_index=asset_stage.get("state_index"),
             trace=trace,
+            references=usable_references,
         )
     asset_index_for_scene = {
         "materials": dict(ap_outputs.get("materials", {})),
@@ -543,6 +545,8 @@ def store_run(sink, project, run: StageRun, input_hash: str) -> None:
     ``project`` is the project the existing state index is read from."""
     outputs = dict(run.outputs)
     outputs["last_input_hash"] = input_hash
+    if run.stage_key == "asset_processor" and project is not None:
+        outputs = keep_earlier_records(project, outputs)
     sink.update_outputs(run.stage_key, outputs)
 
     # Merge this run's state index onto the existing one, so assets the run
@@ -556,6 +560,33 @@ def store_run(sink, project, run: StageRun, input_hash: str) -> None:
         sink.update_outputs("state_index", existing)
 
     sink.update_status(run.stage_key, run.status)
+
+
+def keep_earlier_records(project, outputs: dict) -> dict:
+    """The asset stage's outputs of a run, with the prefab records of earlier
+    runs that this run did not convert again (pack_references D.7).
+
+    A record is kept while its converted file is on disk below the stage's
+    output folder, marked ``"kept": True``; the run's own records win. A
+    prefab unmarked since is still known - where it was written and its
+    entity map - so the scene stage places it and a project that references
+    this one still finds it. Its files stay until deleted on purpose."""
+    earlier = (project.outputs.get("asset_processor") or {}).get("prefabs") or {}
+    output = (project.stage_settings("asset_processor").get("output_path") or "").strip()
+    if not earlier or not output:
+        return outputs
+    prefabs = dict(outputs.get("prefabs") or {})
+    kept = 0
+    for key, record in earlier.items():
+        if key in prefabs or not record.get("output_path"):
+            continue
+        if (Path(output) / record["output_path"]).is_file():
+            prefabs[key] = dict(record, kept=True)
+            kept += 1
+    outputs = dict(outputs)
+    outputs["prefabs"] = prefabs
+    outputs["kept_prefabs"] = kept
+    return outputs
 
 
 # =============================================================================

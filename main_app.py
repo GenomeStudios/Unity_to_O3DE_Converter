@@ -3679,8 +3679,10 @@ class PrefabProcessorTab(QWidget):
             self._last_run_box.setVisible(False)
             return
 
+        kept = sum(1 for rec in prefab_records.values() if rec.get("kept"))
+        kept_text = f" ({kept} kept from earlier runs, no longer marked)" if kept else ""
         header = QLabel(
-            f"{len(prefab_records)} prefab(s) recorded · Last run {last_run}"
+            f"{len(prefab_records)} prefab(s) recorded{kept_text} · Last run {last_run}"
         )
         header.setStyleSheet("color: #a6e3a1; font-size: 9pt; font-weight: bold;")
         self._last_run_box_lay.addWidget(header)
@@ -3693,6 +3695,7 @@ class PrefabProcessorTab(QWidget):
             mat_slots = sum(len(v) for v in rec.get("material_slots", {}).values())
             label = QLabel(
                 f"  • {out_path}  ·  {entities} entities, {mat_slots} material slot(s)"
+                + ("  ·  kept" if rec.get("kept") else "")
             )
             label.setStyleSheet("color: #cdd6f4; font-size: 9pt;")
             label.setWordWrap(True)

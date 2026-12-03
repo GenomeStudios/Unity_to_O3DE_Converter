@@ -224,6 +224,30 @@ def test_the_asset_stage_skips_a_marked_prefab_a_reference_provides():
         assert any("provided by 'Office'" in line for line in lines)
 
 
+def test_a_smaller_run_keeps_what_earlier_runs_converted():
+    """D.7: a record of an earlier run stays, marked kept, while its file is
+    on disk; one whose file is gone is dropped; the run's own records win."""
+    from stage_runner import StageRun, store_run
+    with tempfile.TemporaryDirectory() as td:
+        output = Path(td) / "Assets/Office"
+        (output / "Props").mkdir(parents=True)
+        (output / "Props/Chair.prefab").write_text("{}", encoding="utf-8")
+        (output / "Props/Desk.prefab").write_text("{}", encoding="utf-8")
+        project = _project(Path(td) / "Office.u2oproj.json", "Office", output)
+        project.outputs["asset_processor"] = {"prefabs": {
+            CHAIR_GUID: {"source_guid": CHAIR_GUID, "output_path": "Props/Chair.prefab"},
+            DESK_GUID: {"source_guid": DESK_GUID, "output_path": "Props/Desk.prefab", "old": True},
+            STOOL_GUID: {"source_guid": STOOL_GUID, "output_path": "Props/Stool.prefab"}}}
+        run = StageRun(stage_key="asset_processor", summary="", errors=0, outputs={"prefabs": {
+            DESK_GUID: {"source_guid": DESK_GUID, "output_path": "Props/Desk.prefab"}}})
+        store_run(project, project, run, "hash")
+        prefabs = project.outputs["asset_processor"]["prefabs"]
+        assert set(prefabs) == {CHAIR_GUID, DESK_GUID}
+        assert prefabs[CHAIR_GUID]["kept"] is True
+        assert "kept" not in prefabs[DESK_GUID] and "old" not in prefabs[DESK_GUID]
+        assert project.outputs["asset_processor"]["kept_prefabs"] == 1
+
+
 # =============================================================================
 # THE PROJECT FILE AND PRE-FLIGHT
 # =============================================================================

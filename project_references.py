@@ -22,6 +22,8 @@ folder when they were added from a saved project, absolute otherwise.
     load_references(project)          every reference, loaded, with its problem
     ReferenceProject                  what one reference offers
     provided_prefabs(references)      {prefab guid: (reference, its record)}
+    provided_materials(references)    {material guid: its hint}
+    provided_texture(references, ...) the file a reference wrote for a texture
     reference_fingerprint(project)    what the stages' input hashes take
     listed_path_for(project, file)    how a chosen file is written in the list
     absolute_reference_paths(project) the list with every path made absolute
@@ -61,6 +63,9 @@ class ReferenceProject:
                       prefabs it converted
     ``materials``     {material guid: material hint}
     ``meshes``        its asset index of meshes, as its outputs hold it
+    ``textures``      {texture guid: the file it copied the texture to}
+    ``asset_source``  the folder its asset stage converted from
+    ``mirrored``      whether its output keeps the source's folders
     ``last_run``      when its asset stage last ran ("" if never)
     ``last_input_hash`` the input hash of that run
     ``problem``       why it cannot be used ("" when it can)
@@ -73,6 +78,9 @@ class ReferenceProject:
     prefabs:         Dict[str, dict] = field(default_factory=dict)
     materials:       Dict[str, str] = field(default_factory=dict)
     meshes:          dict = field(default_factory=dict)
+    textures:        Dict[str, str] = field(default_factory=dict)
+    asset_source:    Optional[Path] = None
+    mirrored:        bool = False
     last_run:        str = ""
     last_input_hash: str = ""
     problem:         str = ""
@@ -90,6 +98,33 @@ class ReferenceProject:
         if record is None or self.asset_output is None or not record.get("output_path"):
             return None
         return self.asset_output / record["output_path"]
+
+    def converted_texture(self, guid: str, texture_source: Path, file_name: str) -> Optional[Path]:
+        """The file ``file_name`` the reference wrote for a texture, or None.
+
+        ``file_name`` is the copy's name, or the name of an image made from
+        one of the texture's channels (``<stem>_Roughness.png``): such an
+        image lies beside where the copy goes. The folder is found by the
+        texture's guid in the reference's own records, else by the
+        reference's layout rule (its source's folders kept, or one
+        ``Textures`` folder)."""
+        from integrated_asset_processor import mirrored_folder
+
+        if self.asset_output is None:
+            return None
+        folders = []
+        recorded = self.textures.get(guid)
+        if recorded:
+            folders.append(Path(recorded).parent)
+        if self.mirrored and self.asset_source is not None:
+            folders.append(self.asset_output / mirrored_folder(self.asset_source, Path(texture_source)))
+        elif not self.mirrored:
+            folders.append(self.asset_output / "Textures")
+        for folder in folders:
+            candidate = folder / file_name
+            if candidate.is_file():
+                return candidate
+        return None
 
     def summary(self) -> str:
         """One line for a list: name, what it converted, when, and any
@@ -203,6 +238,13 @@ def load_reference(project, listed: str) -> ReferenceProject:
                          for guid, record in (outputs.get("prefabs") or {}).items()}
     reference.materials = outputs.get("materials") or {}
     reference.meshes = outputs.get("meshes") or {}
+    state_index = (other.outputs_by_platform.get(platform) or {}).get("state_index") or {}
+    reference.textures = {guid: entry["output_files"][0]
+                          for guid, entry in (state_index.get("textures") or {}).items()
+                          if entry.get("output_files")}
+    source = (stage.get("source_path") or "").strip() or (str(other.scope_root) if other.scope_root else "")
+    reference.asset_source = Path(source) if source else None
+    reference.mirrored = bool(stage.get("mirror_source_folders", False))
     reference.last_run = outputs.get("last_run") or ""
     reference.last_input_hash = outputs.get("last_input_hash") or ""
 
@@ -241,6 +283,29 @@ def provided_prefabs(references: List[ReferenceProject]) -> Dict[str, Tuple[Refe
         for guid, record in reference.prefabs.items():
             provided.setdefault(guid, (reference, record))
     return provided
+
+
+def provided_materials(references: List[ReferenceProject]) -> Dict[str, str]:
+    """{material guid: material hint} over the usable references. A guid
+    two references provide is the first listed one's."""
+    provided: Dict[str, str] = {}
+    for reference in references:
+        if reference.usable:
+            for guid, hint in reference.materials.items():
+                provided.setdefault(guid, hint)
+    return provided
+
+
+def provided_texture(references: List[ReferenceProject], guid: str, texture_source: Path,
+                     file_name: str) -> Optional[Path]:
+    """The file a usable reference wrote for a texture (``converted_texture``),
+    the first listed one's; None when none of them wrote it."""
+    for reference in references:
+        if reference.usable:
+            found = reference.converted_texture(guid, texture_source, file_name)
+            if found is not None:
+                return found
+    return None
 
 
 def meta_guid(source_file: Path) -> Optional[str]:

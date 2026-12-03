@@ -660,6 +660,16 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _is_below(path: Path, folder: Path) -> bool:
+    """Whether ``path`` lies inside ``folder`` (a file of this run's output,
+    not one of a reference project's)."""
+    try:
+        Path(os.path.abspath(path)).relative_to(os.path.abspath(folder))
+        return True
+    except ValueError:
+        return False
+
+
 def _find_project_root(start: Path) -> Optional[Path]:
     """Walk up from ``start`` looking for the directory that contains
     ``project.json`` (the O3DE project root). Returns that directory,
@@ -804,10 +814,23 @@ class IntegratedAssetProcessor:
                  strip_lods:        bool = True,
                  options:           Optional[Dict] = None,
                  platform=None,
-                 trace=None):
+                 trace=None,
+                 references: Optional[list] = None):
         self.unity_assets_root = unity_assets_root
         self.output_root = output_root
         self.log = log_callback or print
+
+        # What the reference projects converted, used in place of this
+        # project's duplicate (`project_references`, pack_references D.3,
+        # D.6): a nested prefab of theirs is an instance of their converted
+        # prefab, with their entity map; a material of theirs is named by
+        # their hint and not converted again; a texture they copied is named
+        # from their output and not copied again. The first listed wins.
+        from project_references import provided_materials, provided_prefabs
+        self._references = [reference for reference in references or [] if reference.usable]
+        self.reference_prefabs = provided_prefabs(self._references)
+        self.reference_materials = provided_materials(self._references)
+        self._reference_textures: Dict[tuple, str] = {}   # (guid, file name) -> file, "" for none
 
         # The asset stage's options the emitters read
         # (`stage_runner.asset_stage_options`): where a spot light sits,
@@ -1019,8 +1042,9 @@ class IntegratedAssetProcessor:
     # emitter asks here, so the two layouts differ in this section only.
     # =========================================================================
 
-    def output_folder(self, flat_folder: Path, source_file: Optional[Path]) -> Path:
-        """The folder a converted asset is written into, made if need be.
+    def output_folder(self, flat_folder: Path, source_file: Optional[Path], make: bool = True) -> Path:
+        """The folder a converted asset is written into, made if need be
+        (``make``; off to ask where a file would be without making it).
 
         Flat layout: ``flat_folder``, one of the four by kind
         (``Prefabs``, ``Materials``, ``Textures``, ``Meshes``). Two source
@@ -1035,12 +1059,14 @@ class IntegratedAssetProcessor:
             folder = self.output_root / mirrored_folder(self.unity_assets_root, Path(source_file))
         else:
             folder = flat_folder
-        folder.mkdir(parents=True, exist_ok=True)
+        if make:
+            folder.mkdir(parents=True, exist_ok=True)
         return folder
 
-    def prefab_output_path(self, prefab_path: Path) -> Path:
-        """Where the converted prefab of a Unity prefab is written."""
-        return self.output_folder(self.prefabs_dir, prefab_path) / f"{Path(prefab_path).stem}.prefab"
+    def prefab_output_path(self, prefab_path: Path, make: bool = True) -> Path:
+        """Where the converted prefab of a Unity prefab is written; its
+        folder is made unless ``make`` is off."""
+        return self.output_folder(self.prefabs_dir, prefab_path, make) / f"{Path(prefab_path).stem}.prefab"
 
     def hint_folder(self, output_file: Path) -> str:
         """The folder part of the hint of an asset made from ``output_file``:
@@ -2270,6 +2296,11 @@ class IntegratedAssetProcessor:
 
     def _process_material(self, material_guid: str) -> Optional[str]:
         """Process Unity material and create O3DE material"""
+        # A material a reference project converted is used from there.
+        reference_hint = self.reference_materials.get(material_guid)
+        if reference_hint:
+            return reference_hint
+
         # Check if already processed
         if material_guid in self.processed_materials:
             return self.processed_materials[material_guid]
@@ -2386,11 +2417,20 @@ class IntegratedAssetProcessor:
         
         # Add texture properties. A texture this run wrote is named by its
         # path from the material's own folder ("../Textures/<file>" in the
-        # flat layout); a path the user gave as an override stays as written.
+        # flat layout), and so is one a reference project wrote (given as an
+        # absolute path: "../../OfficePack/Textures/<file>"); a path the user
+        # gave as an override stays as written.
+        override_slots = {slot for slot, path in override_textures.items() if path}
         for o3de_prop, texture_rel_path in texture_paths.items():
-            if not Path(texture_rel_path).is_absolute() and (self.output_root / texture_rel_path).is_file():
-                relative_texture_path = Path(os.path.relpath(
-                    self.output_root / texture_rel_path, output_path.parent)).as_posix()
+            given = Path(texture_rel_path)
+            if not given.is_absolute() and (self.output_root / given).is_file():
+                written = self.output_root / given
+            elif given.is_absolute() and o3de_prop not in override_slots and given.is_file():
+                written = given
+            else:
+                written = None
+            if written is not None:
+                relative_texture_path = Path(os.path.relpath(written, output_path.parent)).as_posix()
             else:
                 relative_texture_path = texture_rel_path
             
@@ -2457,9 +2497,15 @@ class IntegratedAssetProcessor:
             # builder to keep it (see targets/o3de/texture_settings.py).
             from targets.o3de.texture_settings import write_opacity_texture_settings
             base_texture = self.output_root / texture_paths.get('baseColor', '')
-            if base_texture.is_file():
+            if base_texture.is_file() and _is_below(base_texture, self.output_root):
                 write_opacity_texture_settings(base_texture, cutout=(opacity_mode == 'Cutout'))
                 self.log(f"      Texture settings: {base_texture.name} keeps its alpha as opacity")
+            elif base_texture.is_file() and not Path(str(base_texture) + ".assetinfo").is_file():
+                # A reference project's texture: its settings are the
+                # reference's to write, and a reference is never written.
+                self.coverage.warn(
+                    f"Material '{output_name}' uses the alpha of '{base_texture.name}' as opacity; the "
+                    f"texture is a reference project's, which keeps it without opacity settings.")
 
         if opacity_mode == 'Cutout' and 'baseColor.textureMap' not in prop_values:
             prop_values.pop('opacity.mode', None)
@@ -2503,8 +2549,24 @@ class IntegratedAssetProcessor:
 
         return asset_hint
     
+    def _reference_texture(self, texture_guid: str, texture_path: Path, file_name: str) -> Optional[str]:
+        """The file a reference project wrote for a texture under
+        ``file_name`` (its copy, or an image of one of its channels), as an
+        absolute path; None when no reference wrote it
+        (`project_references.provided_texture`)."""
+        if not self._references:
+            return None
+        key = (texture_guid, file_name)
+        if key not in self._reference_textures:
+            from project_references import provided_texture
+            found = provided_texture(self._references, texture_guid, texture_path, file_name)
+            self._reference_textures[key] = str(found) if found is not None else ""
+        return self._reference_textures[key] or None
+
     def _process_texture(self, texture_guid: str) -> Optional[str]:
-        """Process texture - copy to output directory"""
+        """Process texture - copy to output directory. A texture a reference
+        project copied is not copied again: its file there is returned, as
+        an absolute path."""
         if texture_guid in self.processed_textures:
             return self.processed_textures[texture_guid]
         
@@ -2512,7 +2574,14 @@ class IntegratedAssetProcessor:
         if not texture_path or texture_path.suffix.lower() not in self.asset_db.texture_extensions:
             self.coverage.record_missing_texture(texture_guid)
             return None
-        
+
+        # A texture a reference project copied is named from its output.
+        greyscale = is_greyscale_tga(texture_path) and PIL_AVAILABLE
+        reused = self._reference_texture(
+            texture_guid, texture_path, texture_path.with_suffix(".png").name if greyscale else texture_path.name)
+        if reused:
+            return reused
+
         # Copy texture to output
         output_path = self.output_folder(self.textures_dir, texture_path) / texture_path.name
 
@@ -2581,6 +2650,13 @@ class IntegratedAssetProcessor:
             return None
 
         output_name = f"{texture_path.stem}{suffix}.png"
+
+        # The same image a reference project wrote is named from its output.
+        reused = self._reference_texture(texture_guid, texture_path, output_name)
+        if reused:
+            self.processed_inverted_textures[cache_key] = reused
+            return reused
+
         output_path = self.output_folder(self.textures_dir, texture_path) / output_name
         relative_path = self.output_relative(output_path)
 

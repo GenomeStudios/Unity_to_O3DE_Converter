@@ -46,7 +46,7 @@ import random
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import matrix3
 from platforms.unity.components.base import ProcessingContext
@@ -521,12 +521,66 @@ def load_entity_map_sidecar(worker, source_prefab_path: Path) -> Optional[Dict]:
 # Container + nested-instance + bare-entity emitters
 # ---------------------------------------------------------------------------
 
+class NestedTarget(NamedTuple):
+    """What a nested prefab instance points at.
+
+    ``converted``   the converted prefab file the instance's ``Source`` names
+    ``entity_map``  its entity map, for the placement's overrides (None when
+                    this run did not convert it and no reference holds it)
+    ``provider``    the reference project that converted it; "" for this
+                    project's own
+    """
+    converted:  Path
+    entity_map: Optional[Dict]
+    provider:   str
+
+
+def nested_prefab_target(worker, guid: str) -> Optional[NestedTarget]:
+    """Where the nested prefab of a Unity guid is converted, and its entity
+    map: a reference project's converted prefab first (pack_references D.3),
+    then this project's own - written by this run (a nested prefab is
+    converted before the one that nests it) or by an earlier one. None when
+    no converted file exists: an instance would name a file the engine
+    cannot load."""
+    if not guid:
+        return None
+    provided = getattr(worker, "reference_prefabs", {}).get(guid)
+    if provided is not None:
+        reference, record = provided
+        converted = reference.converted_prefab(guid)
+        if converted is not None and converted.is_file():
+            return NestedTarget(converted, record, reference.name)
+    source = worker.asset_db.resolve_guid(guid)
+    if source is None or source.suffix != ".prefab":
+        return None
+    converted = worker.prefab_output_path(source, make=False)
+    if not converted.is_file():
+        return None
+    return NestedTarget(converted, load_entity_map_sidecar(worker, source), "")
+
+
+def note_missing_nested_prefab(worker, go: GameObject, prefab_path: Optional[Path]) -> None:
+    """A nested prefab converted nowhere - not by this project, not by a
+    reference project: named in the coverage, warned about, and noted on
+    the empty entity that stands in its place."""
+    guid = go.prefab_source_guid
+    name = prefab_path.name if prefab_path is not None else guid
+    worker.coverage.record_missing_prefab(guid)
+    if prefab_path is None:
+        where = "is outside this project's source and no reference project converted it"
+    else:
+        where = "is not converted by this project nor by a reference project"
+    worker.coverage.warn(f"Nested prefab '{name}' (placed as '{go.name}') {where}: "
+                         f"an empty entity with a note stands in its place.")
+    go.component_data.setdefault("unconverted", []).append(
+        f"a placement of '{name}', which is not converted")
+
+
 def entity_map_by_guid(worker, guid: str) -> Optional[Dict]:
-    """The entity map of the prefab with this Unity guid, when this run has
-    converted it already (a nested prefab is converted before the one that
-    nests it)."""
-    source = worker.asset_db.resolve_guid(guid) if guid else None
-    return load_entity_map_sidecar(worker, source) if source else None
+    """The entity map of the prefab with this Unity guid: a reference
+    project's, else this run's when it has converted it already."""
+    target = nested_prefab_target(worker, guid)
+    return target.entity_map if target is not None else None
 
 
 def create_container_entity(worker, root_go: GameObject) -> Dict:
@@ -589,8 +643,9 @@ def create_container_entity(worker, root_go: GameObject) -> Dict:
     }
 
 
-def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
-                                   parent_entity_id: str) -> Dict:
+def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Optional[Path],
+                                   parent_entity_id: str,
+                                   target: Optional[NestedTarget] = None) -> Dict:
     """Emit a nested-prefab Instance entry with JSON-patch overrides.
 
     Tier 1 = Transform (translate/rotate/scale on ContainerEntity).
@@ -606,16 +661,21 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
     file's project-relative path with original case. The pre-2026-05-31
     formula (``{asset_hint_root}/prefabs/<name>``) coupled the Source
     path to the lowercased asset-hint root, which worked on Windows by
-    accident (case-insensitive FS) and broke on Linux/macOS."""
+    accident (case-insensitive FS) and broke on Linux/macOS.
+
+    ``target`` is ``nested_prefab_target(...)``: the converted file and the
+    entity map, a reference project's when one converted the prefab.
+    Without it they are where this run writes ``prefab_path``."""
     from integrated_asset_processor import _project_relative_path
     # ``prefab_path`` is the Unity source file. The Source of an instance
-    # names the CONVERTED prefab, where this run writes it. The engine wants
-    # one prefab named by one string wherever it is nested, so this must be
-    # the spelling the scene converter uses for the same file: its path from
-    # the O3DE project root, case kept.
-    converted_prefab = worker.prefab_output_path(prefab_path)
+    # names the CONVERTED prefab: a reference project's, or where this run
+    # writes it. The engine wants one prefab named by one string wherever it
+    # is nested, so this must be the spelling the scene converter uses for
+    # the same file: its path from the O3DE project root, case kept.
+    converted_prefab = target.converted if target is not None else worker.prefab_output_path(prefab_path)
+    prefab_name = converted_prefab.name
     rel = _project_relative_path(converted_prefab)
-    source_path = rel if rel else f"{worker.asset_hint_root}/prefabs/{prefab_path.name}"
+    source_path = rel if rel else f"{worker.asset_hint_root}/prefabs/{prefab_name}"
     o3de_transform, _ = convert_to_o3de_coordinates(go.transform)
     euler             = quaternion_to_euler(o3de_transform.rotation)
 
@@ -646,7 +706,7 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
             })
 
     # Scale: what the placement sets, on the instance's root entity.
-    sidecar = load_entity_map_sidecar(worker, prefab_path)
+    sidecar = target.entity_map if target is not None else load_entity_map_sidecar(worker, prefab_path)
     patches += instance_scale_patches(go, sidecar, generate_component_id(worker), worker.coverage.warn,
                                       lambda guid: entity_map_by_guid(worker, guid))
 
@@ -656,7 +716,7 @@ def create_nested_prefab_instance(worker, go: GameObject, prefab_path: Path,
 
     if go.prefab_modifications and not sidecar:
         worker.coverage.warn(
-            f"No entity-map sidecar for source prefab '{prefab_path.name}' — "
+            f"No entity-map sidecar for source prefab '{prefab_name}' — "
             f"non-transform overrides on nested instance '{go.name}' cannot be targeted."
         )
 
@@ -1365,24 +1425,29 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
         instance_id = f"Instance_[{worker.entity_id_counter}]"
         worker.entity_id_counter += 1
 
-        # Find the prefab file for this GUID.
+        # The converted prefab this one nests: a reference project's, or
+        # this project's own (``nested_prefab_target``).
         prefab_path = worker.asset_db.resolve_guid(go.prefab_source_guid)
-        if prefab_path and prefab_path.suffix == '.prefab':
+        target = nested_prefab_target(worker, go.prefab_source_guid)
+        if target is not None:
             # Create instance entry.
             instances_dict[instance_id] = create_nested_prefab_instance(
-                worker, go, prefab_path, parent_entity_id,
+                worker, go, prefab_path, parent_entity_id, target=target,
             )
             if getattr(worker, "trace", None) is not None:
-                worker.trace.record_instance(go, instance_id, prefab_path,
+                worker.trace.record_instance(go, instance_id, prefab_path or target.converted,
                                              instances_dict[instance_id])
             if hasattr(worker, "_nested_records"):
-                nested_map = load_entity_map_sidecar(worker, prefab_path)
+                nested_map = target.entity_map
                 worker._nested_records[go.file_id] = dict(
                     nested_record(go.file_id, go.parent_id, instance_id, nested_map,
                                   active_switches(go.prefab_modifications)),
                     **nested_placement_facts(go, overridden_root_scale(go.prefab_modifications), nested_map))
             return f"{instance_id}/ContainerEntity"
-        # If we can't find the prefab, fall through to create regular entity.
+        # Converted nowhere: an empty entity with a note stands in its place,
+        # and the coverage names it (an instance would name a file that
+        # does not exist, and the engine would not load the prefab).
+        note_missing_nested_prefab(worker, go, prefab_path)
 
     entity_id = generate_entity_id(worker)
     entity_id_map[go.file_id] = entity_id
