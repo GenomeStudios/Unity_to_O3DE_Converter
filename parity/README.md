@@ -76,6 +76,12 @@ Each Unity object of a prefab has up to four kinds of element:
 Other verdicts: `uncooked` (its assets did not cook), `unmatched` (no O3DE entity for the Unity object),
 `unmeasured`, `lod_stripped` (a lower level of detail, dropped on purpose).
 
+A collider's shape is looked for on its object's entity and on every entity above it up to the prefab's container:
+the converter puts a collider there when its object's entity carries a scale by axis, which no primitive collider
+takes. Unity's colliders are paired with the shapes found by where they stand, nearest first, not by the order of the
+components; a shape no collider claims is one more than Unity has, on the object whose entity holds it. (An older
+conversion gave such a collider an entity of its own, `<object>_Collider_<n>`; that name pairs it.)
+
 A failing element has a **residual**, the correction that would put it right, read as "do this to the O3DE
 geometry": `shift (x, y, z) m`, `rot Z 180`, `mirror X`, `scale x0.01`, or a combination. Elements with the same kind
 of residual on the same kind of FBX form a **cluster**. Fix a cluster in the converter, run a cycle, and the report's

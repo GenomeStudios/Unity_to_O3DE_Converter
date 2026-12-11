@@ -75,12 +75,14 @@ class Cycle:
         self.tolerance = bed.config["tolerance"]
         self.tolerance_m = self.tolerance["geometry_mm"] / 1000.0
 
-        # O3DE entities by (instance path below the level, alias), and children.
+        # O3DE entities by (instance path below the level, alias), by id, and children.
         self.entities: Dict[Tuple[str, str], dict] = {}
+        self.by_id: Dict[str, dict] = {}
         self.children: Dict[str, List[dict]] = defaultdict(list)
         for entity in self.record.entities:
             path = "/".join(entity["prefab"]["instancePath"].split("/")[1:])
             self.entities[(path, entity["prefab"]["alias"])] = entity
+            self.by_id[entity["id"]] = entity
             self.children[entity["parent"]].append(entity)
 
         # The baked level's cells, by the converted prefab each one holds,
@@ -415,62 +417,151 @@ def unity_collider_geometry(cycle: Cycle, collider: dict, frame_unity: np.ndarra
     return None
 
 
-# The entity the converter makes for a collider that cannot sit on its
+# The entity an older converter made for a collider that could not sit on its
 # object's own: "<object>_Collider_<n>", n the collider's place in Unity's list.
 COLLIDER_ENTITY = re.compile(r"_Collider_(\d+)$")
 
 NO_POINTS = np.empty((0, 3))
 
 
-def o3de_shapes(cycle: Cycle, entity: dict, traced: dict, container_inverse: np.ndarray,
-                count: int) -> Tuple[List[np.ndarray], int]:
-    """The collider shape made for each of a Unity object's ``count``
-    colliders, as points in the prefab frame, by the collider's place in
-    Unity's list (no points where none was made); and how many shapes are
-    left over.
+def collider_pairs(cycle: Cycle, objects: List[dict], matched: Dict[int, Tuple[dict, dict]],
+                   frames: Dict[int, np.ndarray], container: dict,
+                   container_inverse: np.ndarray) -> Dict[int, dict]:
+    """Which O3DE collider shape stands for which Unity collider, over one
+    placed prefab: ``{object index: {"geometry": [Unity's, per collider],
+    "shapes": [the shape's points, per collider], "left_over": n}}``.
 
-    A collider with an entity of its own says which one it is by that
-    entity's name. The shapes on the object's own entity belong, in order,
-    to the colliders that have no such entity. (Going by the order of the
-    entities instead pairs the wrong ones as soon as a collider has no shape
-    at all: a mesh collider whose mesh the Unity project has lost.)"""
-    def points_of(owner: dict) -> List[np.ndarray]:
-        found = []
-        for shape in owner["colliders"]:
-            pose = matrix_from_rows(shape["bodyWorld"]) @ matrix_from_trs(
-                shape["localPosition"], shape["localRotation"], 1.0)
-            points = transform_points(container_inverse @ pose, cycle.record.collider_positions(shape["key"]))
-            cycle.draw("o3de", "collider", points,
-                       views.triangle_edges(cycle.record.collider_indices(shape["key"])))
-            found.append(points)
-        return found
+    ``matched`` gives each object its entity and trace record, ``frames``
+    its matrix in the prefab frame (Unity's axes). Points are in the prefab
+    frame (O3DE's axes); a collider no shape stands for has none.
 
-    by_place: Dict[int, np.ndarray] = {}
-    left_over = 0
-    child_ids = {child["entity_id"] for child in traced.get("child_entities", [])}
-    for child in cycle.children.get(entity["id"], []):
-        if child["prefab"]["alias"] not in child_ids:
+    A collider's shape may sit on its object's own entity, or on an entity
+    above it up to the prefab's container: the converter puts a collider
+    there when its object's entity carries a scale by axis, which no
+    primitive collider takes. An older converter gave such a collider an
+    entity of its own below the object, named after the collider's place
+    (``COLLIDER_ENTITY``); that name pairs it.
+
+    The rest is paired by where the shapes stand, nearest first: one entity
+    holds its colliders in an order its components do not fix, and a host
+    above holds the colliders of several objects. A collider that is
+    switched off or has nothing to measure claims no shape. A shape no
+    collider claims is left over on the object whose entity holds it (the
+    container's, on the root object)."""
+    shapes: List[np.ndarray] = []           # every shape of the prefab, by id
+    on_entity: Dict[str, List[int]] = {}    # entity id -> its shapes' ids
+
+    def shapes_of(entity: dict) -> List[int]:
+        if entity["id"] not in on_entity:
+            on_entity[entity["id"]] = []
+            for shape in entity["colliders"]:
+                pose = matrix_from_rows(shape["bodyWorld"]) @ matrix_from_trs(
+                    shape["localPosition"], shape["localRotation"], 1.0)
+                points = transform_points(container_inverse @ pose, cycle.record.collider_positions(shape["key"]))
+                cycle.draw("o3de", "collider", points,
+                           views.triangle_edges(cycle.record.collider_indices(shape["key"])))
+                on_entity[entity["id"]].append(len(shapes))
+                shapes.append(points)
+        return on_entity[entity["id"]]
+
+    by_index = {item["index"]: item for item in objects}
+    paired: Dict[int, dict] = {}
+    owned: Dict[int, List[int]] = {}        # object index -> the shapes left over there count for
+    candidates = []                         # (cost, object index, collider place, shape id)
+    for index, (entity, traced) in matched.items():
+        item = by_index[index]
+        geometry = [None if not collider.get("enabled", True)
+                    else unity_collider_geometry(cycle, collider, frames[index])
+                    for collider in item["colliders"]]
+        paired[index] = {"geometry": geometry, "shapes": [NO_POINTS] * len(geometry), "left_over": 0}
+        places = [place for place, measured in enumerate(geometry) if measured is not None]
+
+        # Older form: an entity of the collider's own, below the object. All
+        # it holds stands for the collider its name gives.
+        named: Dict[int, int] = {}          # shape id -> the collider place its entity names
+        child_ids = {child["entity_id"] for child in (traced or {}).get("child_entities", [])}
+        owned[index] = list(shapes_of(entity))
+        for child in cycle.children.get(entity["id"], []):
+            if child["prefab"]["alias"] not in child_ids or not shapes_of(child):
+                continue
+            numbered = COLLIDER_ENTITY.search(child["name"])
+            if numbered and int(numbered.group(1)) < len(geometry):
+                named[len(shapes)] = int(numbered.group(1))
+                owned[index].append(len(shapes))
+                shapes.append(np.concatenate([shapes[shape_id] for shape_id in shapes_of(child)]))
+            else:
+                owned[index] += shapes_of(child)
+
+        pool = list(owned[index])
+        for above in entities_above(cycle, entity, container):
+            pool += shapes_of(above)
+        for shape_id in pool:
+            for place in places:
+                if shape_id in named:
+                    if named[shape_id] == place:
+                        candidates.append((-1.0, index, place, shape_id))
+                    continue
+                candidates.append((bounds_distance(geometry[place], shapes[shape_id]), index, place, shape_id))
+
+    claimed, filled = set(), set()
+    for _, index, place, shape_id in sorted(candidates, key=lambda candidate: candidate[0]):
+        if shape_id in claimed or (index, place) in filled:
             continue
-        numbered = COLLIDER_ENTITY.search(child["name"])
-        shapes = points_of(child)
-        if not shapes:
-            continue
-        if numbered and int(numbered.group(1)) < count and int(numbered.group(1)) not in by_place:
-            by_place[int(numbered.group(1))] = np.concatenate(shapes)
-        else:
-            left_over += len(shapes)
+        claimed.add(shape_id)
+        filled.add((index, place))
+        paired[index]["shapes"][place] = shapes[shape_id]
 
-    own = points_of(entity)
-    free = [place for place in range(count) if place not in by_place]
-    for place, shape in zip(free, own):
-        by_place[place] = shape
-    left_over += max(0, len(own) - len(free))
-    return [by_place.get(place, NO_POINTS) for place in range(count)], left_over
+    # What is left on an object's entity stands for its switched-off
+    # colliders first (a shape where Unity has none), then is left over.
+    for index in paired:
+        switched_off = [place for place, collider in enumerate(by_index[index]["colliders"])
+                        if not collider.get("enabled", True)]
+        spare = [shape_id for shape_id in owned[index] if shape_id not in claimed]
+        for place, shape_id in zip(switched_off, spare):
+            claimed.add(shape_id)
+            paired[index]["shapes"][place] = shapes[shape_id]
+        paired[index]["left_over"] = sum(1 for shape_id in owned[index] if shape_id not in claimed)
+    root = objects[0]["index"] if objects else None
+    container_left = sum(1 for shape_id in shapes_of(container) if shape_id not in claimed)
+    if container_left and root in paired:
+        paired[root]["left_over"] += container_left
+    return paired
 
 
-def collider_elements(cycle: Cycle, item: dict, entity: dict, traced: dict,
-                      frame_unity: np.ndarray, container_inverse: np.ndarray) -> List[dict]:
-    shapes, left_over = o3de_shapes(cycle, entity, traced, container_inverse, len(item["colliders"]))
+def entities_above(cycle: Cycle, entity: dict, container: dict) -> List[dict]:
+    """The entities above one, nearest first, up to and with the container
+    of the prefab it is in."""
+    above: List[dict] = []
+    current = entity
+    while current["id"] != container["id"] and len(above) < 256:
+        current = cycle.by_id.get(current["parent"])
+        if current is None:
+            break
+        above.append(current)
+    return above
+
+
+def bounds_distance(geometry: dict, points: np.ndarray) -> float:
+    """How far a shape's bounds lie from a Unity collider's, in metres: the
+    largest difference of the six faces of the two boxes, both in the
+    prefab frame. Enough to pair a shape with its collider, not to judge
+    it (``collider_elements`` does that)."""
+    if "points" in geometry:
+        low, high = geometry["points"].min(axis=0), geometry["points"].max(axis=0)
+    elif geometry["kind"] == "Sphere":
+        low, high = geometry["center"] - geometry["radius"], geometry["center"] + geometry["radius"]
+    else:
+        low = geometry["ends"].min(axis=0) - geometry["radius"]
+        high = geometry["ends"].max(axis=0) + geometry["radius"]
+    if len(points) == 0:
+        return float("inf")
+    return float(max(np.abs(points.min(axis=0) - low).max(), np.abs(points.max(axis=0) - high).max()))
+
+
+def collider_elements(cycle: Cycle, item: dict, paired: dict) -> List[dict]:
+    """The elements of one object's colliders, each against the shape
+    ``collider_pairs`` found for it."""
+    shapes, left_over = paired["shapes"], paired["left_over"]
     elements = []
     for index, collider in enumerate(item["colliders"]):
         element = {"kind": "collider", "collider": collider["type"], "index": index}
@@ -483,7 +574,7 @@ def collider_elements(cycle: Cycle, item: dict, entity: dict, traced: dict,
                                  "residual": "Unity's collider is switched off; O3DE holds a shape",
                                  "signature": "collider: a shape though switched off in Unity"})
             continue
-        geometry = unity_collider_geometry(cycle, collider, frame_unity)
+        geometry = paired["geometry"][index]
         if geometry is None:
             elements.append({**element, "status": "unmeasured"})
             continue
@@ -631,12 +722,21 @@ def compare_prefab(cycle: Cycle, entry: dict) -> dict:
         for level in item["lods"][1:]:
             stripped.update(index for index in level["rendererObjects"] if index not in kept)
 
+    # Every object's entity first: a collider's shape may sit on another
+    # object's entity (`collider_pairs`).
+    resolved = {item["index"]: resolve_entity(cycle, cell["alias"], item) for item in objects}
+    frames = {item["index"]: to_prefab_frame @ matrix_from_rows(item["matrix"]) for item in objects}
+    pairs = collider_pairs(cycle, objects,
+                           {index: (entity, traced) for index, (entity, traced, _) in resolved.items()
+                            if entity is not None},
+                           frames, container, container_inverse)
+
     matched_ids = set()
     for item in objects:
         record = {"index": item["index"], "path": item["path"], "elements": []}
         result["objects"].append(record)
-        frame_unity = to_prefab_frame @ matrix_from_rows(item["matrix"])
-        entity, traced, why = resolve_entity(cycle, cell["alias"], item)
+        frame_unity = frames[item["index"]]
+        entity, traced, why = resolved[item["index"]]
 
         if entity is None:
             status = "lod_stripped" if item["index"] in stripped else "unmatched"
@@ -655,8 +755,8 @@ def compare_prefab(cycle: Cycle, entry: dict) -> dict:
                 record["elements"].append(material_element(item, traced))
             else:
                 record["elements"].append(hidden_mesh_element(item, entity))
-        if item["colliders"]:
-            record["elements"] += collider_elements(cycle, item, entity, traced, frame_unity, container_inverse)
+        if item["colliders"] or pairs[item["index"]]["left_over"]:
+            record["elements"] += collider_elements(cycle, item, pairs[item["index"]])
 
     statuses = [element["status"] for record in result["objects"] for element in record["elements"]]
     result["status"] = next((status for status in STATUS_ORDER if status in statuses), "pass")

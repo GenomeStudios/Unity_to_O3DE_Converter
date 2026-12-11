@@ -35,7 +35,7 @@ Component processors live in `platforms/unity/components/`; auto-discovery is ro
 - **YAML parsing**: parses Unity prefab multi-doc YAML (anchors pattern), extracts GameObject, Transform, MeshFilter, MeshRenderer, Rigidbody, BoxCollider, SphereCollider, CapsuleCollider, MeshCollider, PrefabInstance
 - **Hierarchy building**: resolves transform→GameObject IDs, builds bidirectional parent/child tree
 - **Component processor system**: auto-discovered, WEIGHT-ordered plugin modules in `platforms/unity/components/`
-  - `mesh.py` (25), `material.py` (50), `rigidbody.py` (75), `box_collider.py` (100), `sphere_collider.py` (125), `capsule_collider.py` (150), `mesh_collider.py` (175), `light.py` (510)
+  - `mesh.py` (25), `material.py` (50), `rigidbody.py` (75, dynamic bodies only), `colliders.py` (100: all four Unity colliders, since 2026-12-10), `light.py` (510)
 - **Texture scraping**: copies textures to `Textures/` output dir, tracks by GUID
 - **Mesh scraping**: copies FBX/mesh files to `Meshes/` output dir
 - **Material pipeline**:
@@ -61,7 +61,7 @@ Component processors live in `platforms/unity/components/`; auto-discovery is ro
   - `build_fbx_node_paths`: maps entity file_ids to `RootNode.ModelName.ChildName` FBX paths
   - `write_fbx_assetinfo`: writes a `CoordinateSystemRule` from the user's `mesh_settings.default_rotation` (Euler XYZ degrees) **directly** — no auto-composition. The legacy Y-up→Z-up auto-correction was removed 2026-05-27 because per-mesh defaults + overrides now let the user author rotation explicitly, and the auto-correction overcompensated. Y-up detection is retained only for an informational log line. `correction_quat` is still accepted as a writer parameter for future plugins to opt into but it is not applied.
   - `read_fbx_hierarchy` (binary FBX parser): extracts Model/Geometry/Material/LayerElement sub-objects (UV channels, vertex color layers) for full selectedNodes lists
-- **Shape component defaults**: `EditorBoxShapeComponent` emits `DisplayFilled: false` + `IsFilled: false`; all shape colliders emit `DebugDrawSettings: {LocallyEnabled: false}`
+- **Collider components** (2026-12-10, `mem:multi_collider/plan`): every collider component emits `DebugDrawSettings: {LocallyEnabled: false}`; no shape component is written for a collider any more
 
 ### Unified Light (`light.py`, weight=510)
 Single processor handles all Unity `Light` types via `m_Type` dispatch. Supersedes the
@@ -104,10 +104,10 @@ Caveat: if a Unity prefab root has an intentionally non-identity scale (rare for
 
 ### Physics — Code Present, Needs Verification ⚠
 - **`_parse_collider_data`**: parses center, size (Box), radius (Sphere/Capsule), height+direction (Capsule), mesh GUID + convex flag (MeshCollider), is_trigger flag
-- **`_create_physx_components`**: Box/Sphere/Capsule/MeshCollider all emitting correct shape + ShapeCollider components
+- **Colliders as components** (2026-12-10, `mem:multi_collider/plan`): `platforms/unity/components/colliders.py` writes a Box/Sphere/Capsule as a PhysX Primitive Collider (`EditorColliderComponent`) and a MeshCollider as a PhysX Mesh Collider, several on one entity, key `<type>_[<collider file id>]`. A collider whose object's entity carries a scale by axis goes on the nearest entity above with none (under a stretched or mirrored placement: the placement's container, kept in the game), Unity's scale worked into the shape. No PhysX Shape Collider and no collider entity is written anywhere
 - Rigidbody → `EditorRigidBodyComponent` with mass, drag, angular drag, gravity, kinematic, constraint bitmask axis-swapped
-- No Rigidbody + has colliders → `EditorStaticRigidBodyComponent`
-- Multi-collider: extras become child entities `{Name}_Collider_{N}`
+- No Rigidbody + has colliders → one `EditorStaticRigidBodyComponent` on each entity that holds colliders
+- Multi-collider: all of an object's colliders on one entity (the `{Name}_Collider_{N}` child entities are gone since 2026-12-10)
 - **User reports**: collision/rigidbody may have bugs in component linkage; shape offsets need field verification
 - **PhysX mesh collider** (2026-05-28): MeshCollider entities cook a real `.pxmesh` via a **per-sub-mesh** model. A collider's geometry is `m_Mesh = {guid, fileID}` → one FBX node → one PhysX MeshGroup → one pxmesh; many groups may share an assetinfo. Two axes handled: ArtFBX↔ColliderFBX (dedicated `_COL` FBXs are scraped + given a physics-only assetinfo) and Mesh→SubMesh (multi-LOD / multi-submesh `_COL`). fileID→node via real render-correlation → single-mesh node[0] → linear `(fileID-4300000)//2` decode. Groups are TriMesh by default / `export method:1` for convex. State index stores `physx_specs` (replaced `collider_entity_node_map`); component hint via `ctx.collider_pxmesh_mapping[(guid,fileID)]`. Proven end-to-end on Alien Forest (T2), NatureManufacture (T3), Office (T4). Engine-source-verified. See `mem:physx_mesh_collider/*` + `mem:asset_packs/import_catalogue`. In-engine cook verification still pending.
 
@@ -131,7 +131,7 @@ Caveat: if a Unity prefab root has an intentionally non-identity scale (rare for
   - During parse: component blocks (BoxCollider, Rigidbody, Light, etc.) collected and dispatched to `processor.parse()`
   - During emit: `processor.emit()` called on every non-prefab entity; physics, directional light, and any other registered processor components are written
   - Mesh and material emit silently skipped (no AssetDatabase in scene converter); physics and light fully functional
-  - `_make_bare_entity()` supports overflow collider child entity creation
+  - `_make_bare_entity()` makes a processor's child entity (a spot light's)
   - Log callback wired through from GUI to convertor and into ProcessingContext
 - **Scene-file robustness**: `_to_int()` in `light.py` handles Unity scene files serialising `m_Shadows` / `m_Type` as nested dicts instead of plain ints
 - **Project-driven sidecars**: `UnitySceneConverter.__init__` takes optional `entity_maps_by_stem` and `asset_index` from the project file's `outputs.asset_processor` section, replacing the old `<output>/.ImporterData/*.entitymap.json` and `asset_index.json` reads.

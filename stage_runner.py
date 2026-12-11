@@ -78,8 +78,9 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
     ``asset_stage_options(...)``; ``references`` is
     ``project_references.load_references(project)``: a prefab one of them
     converted is skipped, the reference's prefab takes its place."""
-    from integrated_asset_processor import IntegratedAssetProcessor
+    from integrated_asset_processor import IntegratedAssetProcessor, _find_project_root
     from project_references import provided_prefabs
+    from targets.o3de.import_settings import root_transform_warning
 
     log("\n" + "=" * 60)
     log("STARTING ASSET PROCESSING")
@@ -98,6 +99,13 @@ def run_asset_processor(source_path: str, output_path: str, prefab_files: list, 
         trace=trace,
         references=references,
     )
+
+    # The meshes' import rules assume the O3DE project reads the root
+    # transform of model files; an older project does not.
+    warning = root_transform_warning(_find_project_root(Path(output_path)))
+    if warning:
+        log(f"[Warning] {warning}")
+        processor.coverage.warn(warning)
 
     # A prefab a reference project converted is not converted again: the
     # reference's prefab takes the place of this project's duplicate

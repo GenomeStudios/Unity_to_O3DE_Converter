@@ -198,7 +198,7 @@ def test_a_placement_of_a_reference_prefab_holds_its_overrides():
         red_hint = pack_outputs["materials"][RED]
         assert red_hint in json.dumps(patches), "the pack's red material, by the pack's hint"
         removed = [patch for patch in patches if patch["op"] == "remove"]
-        assert any("EditorBoxShapeComponent" in patch["path"] for patch in removed), \
+        assert any("EditorColliderComponent" in patch["path"] for patch in removed), \
             "the collider the placement takes away"
 
 

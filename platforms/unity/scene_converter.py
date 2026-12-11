@@ -789,7 +789,10 @@ class UnitySceneConverter:
             "Entities": {},
             "Instances": {}
         }
-        
+        # The top host of a collider whose object's entity carries a scale by
+        # axis (`colliders.host_of`).
+        self._level_container = level_data["ContainerEntity"]
+
         entity_id_map = {}
         child_order = []
         
@@ -1215,7 +1218,7 @@ class UnitySceneConverter:
         return f"Entity_[{self.entity_counter}]"
 
     def _make_bare_entity(self, entity_id: str, name: str, parent_entity_id: str) -> Dict:
-        """Create a minimal O3DE entity (used by collider processors for overflow child entities)."""
+        """Create a minimal O3DE entity (used by a processor for a child entity of its own: a spot light's)."""
         return {
             "Id": entity_id,
             "Name": name,
@@ -1349,6 +1352,10 @@ class UnitySceneConverter:
             entity["Components"]["EditorNonUniformScaleComponent"] = non_uniform_scale_component(
                 self._generate_component_id(), o3de_transform.scale)
 
+        # In the level's entities before its children are written: a child's
+        # collider may go on it (`colliders.host_of`).
+        entities_dict[entity_id] = entity
+
         # ---------------------------------------------------------------
         # Component Processors — emit phase (physics, mesh, material, ...)
         # ---------------------------------------------------------------
@@ -1364,6 +1371,8 @@ class UnitySceneConverter:
             make_bare_entity      = self._make_bare_entity,
             log                   = self.log,
             stats                 = self.stats,
+            container             = getattr(self, "_level_container", None),
+            inactive_ids          = getattr(self, "_inactive_ids", set()),
         )
         # For the conversion trace: which processor added which component or
         # child entity, and whether one of them rewrote the transform.
@@ -1371,12 +1380,12 @@ class UnitySceneConverter:
         child_owner: Dict[str, str] = {}
         transform_modified_by = ""
 
-        collider_child_ids: List[str] = []
+        made_child_ids: List[str] = []
         for processor in self.component_processors:
             keys_before = set(entity["Components"])
             transform_before = json.dumps(entity["Components"]["TransformComponent"], sort_keys=True)                 if self.trace is not None else ""
             child_ids = processor.emit(go, entity, ctx)
-            collider_child_ids.extend(child_ids)
+            made_child_ids.extend(child_ids)
             if self.trace is not None:
                 owner = type(processor).__name__
                 for key in set(entity["Components"]) - keys_before:
@@ -1391,7 +1400,7 @@ class UnitySceneConverter:
                                      transform_modified_by)
 
         # ---------------------------------------------------------------
-        # Child entities: GO children + any collider overflow sub-entities
+        # Child entities: GO children + any a processor made (a spot light's)
         # ---------------------------------------------------------------
         child_order = []
         for child_id in go.children_ids:
@@ -1404,14 +1413,14 @@ class UnitySceneConverter:
                 if child_entity_id:
                     child_order.append(child_entity_id)
 
-        child_order.extend(collider_child_ids)
+        child_order.extend(made_child_ids)
 
         # An object Unity has switched off: its entity and the ones made
         # beside it start inactive and hidden.
         if go.file_id in self._inactive_ids:
             from targets.o3de.prefab_writer import mark_inactive
             mark_inactive(entity)
-            for child_id in collider_child_ids:
+            for child_id in made_child_ids:
                 mark_inactive(entities_dict[child_id])
 
         if child_order:
@@ -1421,6 +1430,5 @@ class UnitySceneConverter:
                 "Child Entity Order": child_order
             }
 
-        entities_dict[entity_id] = entity
         return entity_id
 

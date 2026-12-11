@@ -52,6 +52,17 @@ def euler_xyz_matrix(degrees) -> list:
             [-sy,     sx * cy,                cx * cy]]
 
 
+def o3de_euler_matrix(degrees) -> list:
+    """The matrix of the ``Rotate`` field of an O3DE transform: O3DE builds
+    it as ``Rx(a) * Ry(b) * Rz(c)`` (``AZ::Quaternion::SetFromEulerRadians``,
+    the inverse of ``prefab_writer.quaternion_to_euler``)."""
+    a, b, c = (math.radians(float(value or 0.0)) for value in degrees)
+    ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
+    return [[cb * cc,                 -cb * sc,                sb],
+            [sa * sb * cc + ca * sc,  -sa * sb * sc + ca * cc, -sa * cb],
+            [-ca * sb * cc + sa * sc, ca * sb * sc + sa * cc,  ca * cb]]
+
+
 def quat_to_matrix(quaternion) -> list:
     x, y, z, w = quaternion
     return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w),     2 * (x * z + y * w)],

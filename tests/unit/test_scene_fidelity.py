@@ -28,7 +28,7 @@ from platforms.unity.components.light import (
     ATTENUATION_EXPLICIT, LightComponentProcessor, O3DE_SIMPLE_POINT, PLACEMENT_CHILD, PLACEMENT_OPTION,
     PLACEMENT_TURN, SPOT_CHILD_ROTATION, UNITY_POINT, UNITY_SPOT, light_record,
 )
-from platforms.unity.components.mesh_collider import _write_mesh_collider
+from platforms.unity.components.colliders import mesh_collider_component
 from platforms.unity.types import GameObject, Transform
 from targets.o3de.prefab_writer import (
     light_override_patches, material_override_patches, mesh_override_patches, overrides_a_light, with_light_turn,
@@ -209,10 +209,9 @@ def test_what_belongs_to_baked_lighting_is_reported_and_not_written():
 # =============================================================================
 
 def test_a_collision_mesh_is_not_drawn_in_the_editor():
-    components = {}
-    go = GameObject(file_id="1", name="Wall", transform=Transform())
-    _write_mesh_collider(components, {"type": "MeshCollider"}, go, _context())
-    assert components["EditorMeshColliderComponent"]["DebugDrawSettings"] == {"LocallyEnabled": False}
+    component = mesh_collider_component({"type": "MeshCollider"}, "assets/wall.fbx.pxmesh", None, 1)
+    assert component["DebugDrawSettings"] == {"LocallyEnabled": False}
+    assert component["ShapeConfiguration"]["PhysicsAsset"]["Asset"] == {"assetHint": "assets/wall.fbx.pxmesh"}
 
 
 # =============================================================================

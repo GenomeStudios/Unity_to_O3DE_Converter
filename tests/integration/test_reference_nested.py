@@ -139,7 +139,7 @@ def test_a_nested_reference_prefab_is_an_instance_of_the_packs_file():
         moved = [patch for patch in patches if patch["path"].endswith("Transform Data/Translate/0")]
         assert moved and abs(moved[0]["value"] - 2.0) < 1e-6
         assert pack_outputs["materials"][RED] in json.dumps(patches)
-        assert any(patch["op"] == "remove" and "EditorBoxShapeComponent" in patch["path"] for patch in patches)
+        assert any(patch["op"] == "remove" and "EditorColliderComponent" in patch["path"] for patch in patches)
 
 
 def test_the_games_entity_map_keeps_the_pack_prefabs_structure():

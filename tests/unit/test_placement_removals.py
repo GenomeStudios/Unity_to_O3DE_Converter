@@ -102,12 +102,14 @@ def _convert(tmp: Path, text: str):
 
 
 def test_a_collider_switched_off_is_not_written_and_keeps_its_place():
-    """The first of two boxes is off: the second keeps its number, which
-    its entity is named by, and the object's own entity holds no box."""
+    """The first of two boxes is off: only the second is written, under its
+    own key, and it keeps its place among the object's colliders."""
     with tempfile.TemporaryDirectory() as tmp:
         entities, record = _convert(Path(tmp), _prefab(_component_list(6501, 6502), _box(6501, 0, 1) + _box(6502, 1, 2)))
-        assert "EditorBoxShapeComponent" not in entities["Ramp"]
-        assert entities["Ramp_Collider_1"]["EditorBoxShapeComponent"]["BoxShape"]["Configuration"]["Dimensions"] == [2.0, 2.0, 2.0]
+        assert set(entities) == {"Ramp"}
+        assert "EditorColliderComponent_[6501]" not in entities["Ramp"]
+        box = entities["Ramp"]["EditorColliderComponent_[6502]"]
+        assert box["ShapeConfiguration"]["Box"]["Configuration"] == [2.0, 2.0, 2.0]
         assert "EditorStaticRigidBodyComponent" in entities["Ramp"]
         assert list(record["collider_owners"]) == ["6502"], "a collider that is off has no place to be removed from"
 
@@ -115,7 +117,7 @@ def test_a_collider_switched_off_is_not_written_and_keeps_its_place():
 def test_an_object_whose_only_collider_is_off_gets_no_rigid_body():
     with tempfile.TemporaryDirectory() as tmp:
         entities, record = _convert(Path(tmp), _prefab(_component_list(6501), _box(6501, 0, 1)))
-        assert "EditorStaticRigidBodyComponent" not in entities["Ramp"] and record["static_body_objects"] == []
+        assert "EditorStaticRigidBodyComponent" not in entities["Ramp"] and record["static_body_entities"] == []
 
 
 def test_a_renderer_switched_off_shows_no_model():
@@ -124,7 +126,7 @@ def test_a_renderer_switched_off_shows_no_model():
         text = _prefab(_component_list(3300, 2300, 6501), _cube(0) + _box(6501, 1, 1))
         entities, record = _convert(Path(tmp), text)
         assert "AZ::Render::EditorMeshComponent" not in entities["Ramp"]
-        assert "EditorBoxShapeComponent" in entities["Ramp"], "its collider stays"
+        assert "EditorColliderComponent_[6501]" in entities["Ramp"], "its collider stays"
         assert record["mesh_components"] == {}
 
 
@@ -134,11 +136,10 @@ def test_the_entity_map_says_where_each_collider_and_model_was_written():
         entities, record = _convert(Path(tmp), text)
         own = record["entity_aliases"]["100"]
         assert record["collider_owners"]["6501"] == {
-            "entity": own, "own": False, "object": "100",
-            "components": ["EditorBoxShapeComponent", "EditorShapeColliderComponent"]}
-        second = record["collider_owners"]["6502"]
-        assert second["own"] is True and second["entity"] != own and second["object"] == "100"
-        assert record["static_body_objects"] == ["100"]
+            "entity": own, "components": ["EditorColliderComponent_[6501]"], "static_body": True, "object": "100"}
+        assert record["collider_owners"]["6502"] == {
+            "entity": own, "components": ["EditorColliderComponent_[6502]"], "static_body": True, "object": "100"}
+        assert record["static_body_entities"] == [own]
         assert record["mesh_components"]["100"][0] == "AZ::Render::EditorMeshComponent"
 
 
@@ -146,24 +147,37 @@ def test_the_entity_map_says_where_each_collider_and_model_was_written():
 # WHAT A PLACEMENT TAKES AWAY
 # =============================================================================
 
-# The entity map of a wall: a model with a material, two boxes (the second
-# on an entity of its own), a script, and a lamp with a rigid body below it.
+# The entity map of a wall: a model with a material, two boxes on its
+# entity, a third that its stretched lamp hands to the container, a script,
+# and the lamp's rigid body.
 SIDECAR = {
     "root_entity": "Entity_[1]",
     "entity_aliases": {"100": "Entity_[1]", "101": "Entity_[2]"},
     "collider_owners": {
-        "6501": {"entity": "Entity_[1]", "own": False, "object": "100",
-                 "components": ["EditorBoxShapeComponent", "EditorShapeColliderComponent"]},
-        "6502": {"entity": "Entity_[9]", "own": True, "object": "100",
-                 "components": ["EditorBoxShapeComponent", "EditorShapeColliderComponent"]},
+        "6501": {"entity": "Entity_[1]", "components": ["EditorColliderComponent_[6501]"], "static_body": True,
+                 "object": "100"},
+        "6502": {"entity": "Entity_[1]", "components": ["EditorColliderComponent_[6502]"], "static_body": True,
+                 "object": "100"},
+        "6503": {"entity": "ContainerEntity", "components": ["EditorColliderComponent_[6503]"], "static_body": True,
+                 "object": "101"},
     },
-    "static_body_objects": ["100"],
+    "static_body_entities": ["ContainerEntity", "Entity_[1]"],
     "mesh_components": {"100": ["AZ::Render::EditorMeshComponent", "EditorMaterialComponent"]},
     "renderer_owners": {"2300": "100"},
     "mesh_owners": {"3300": "100"},
     "light_owners": {},
     "rigidbody_owners": {"5400": "101"},
 }
+
+# The same wall converted before colliders were components: its second box
+# had an entity of its own.
+OLDER = dict(SIDECAR, collider_owners={
+    "6501": {"entity": "Entity_[1]", "own": False, "object": "100",
+             "components": ["EditorBoxShapeComponent", "EditorShapeColliderComponent"]},
+    "6502": {"entity": "Entity_[9]", "own": True, "object": "100",
+             "components": ["EditorBoxShapeComponent", "EditorShapeColliderComponent"]},
+}, static_body_objects=["100"])
+del OLDER["static_body_entities"]
 
 
 def _placement(removed=(), overrides=()) -> GameObject:
@@ -181,27 +195,35 @@ def _paths(patches):
 def test_a_removed_collider_leaves_its_entity():
     coverage = CoverageTracker()
     patches = removed_component_patches(_placement(removed=["6501"]), SIDECAR, coverage)
-    assert _paths(patches) == [("remove", "/Entities/Entity_[1]/Components/EditorBoxShapeComponent"),
-                               ("remove", "/Entities/Entity_[1]/Components/EditorShapeColliderComponent")]
+    assert _paths(patches) == [("remove", "/Entities/Entity_[1]/Components/EditorColliderComponent_[6501]")]
     assert (coverage.removed_components, coverage.removed_components_carried) == (1, 1)
 
 
-def test_a_collider_on_an_entity_of_its_own_takes_that_entity_with_it():
-    patches = removed_component_patches(_placement(removed=["6502"]), SIDECAR, CoverageTracker())
-    assert _paths(patches) == [("remove", "/Entities/Entity_[9]")]
+def test_a_collider_on_the_container_leaves_it_with_its_static_body():
+    patches = removed_component_patches(_placement(removed=["6503"]), SIDECAR, CoverageTracker())
+    assert _paths(patches) == [("remove", "/ContainerEntity/Components/EditorColliderComponent_[6503]"),
+                               ("remove", "/ContainerEntity/Components/EditorStaticRigidBodyComponent")]
 
 
 def test_the_last_collider_takes_the_static_rigid_body_with_it():
     patches = removed_component_patches(_placement(removed=["6501", "6502"]), SIDECAR, CoverageTracker())
     assert _paths(patches)[-1] == ("remove", "/Entities/Entity_[1]/Components/EditorStaticRigidBodyComponent")
-    assert len(patches) == 4
+    assert len(patches) == 3
 
 
 def test_a_collider_switched_off_by_the_placement_goes_like_a_removed_one():
     coverage = CoverageTracker()
     patches = removed_component_patches(_placement(overrides=[("6502", "m_Enabled", 0)]), SIDECAR, coverage)
-    assert _paths(patches) == [("remove", "/Entities/Entity_[9]")]
+    assert _paths(patches) == [("remove", "/Entities/Entity_[1]/Components/EditorColliderComponent_[6502]")]
     assert coverage.prefab_overrides["m_Enabled"]["handled"] == 1
+
+
+def test_an_older_runs_collider_entity_goes_whole_and_its_object_loses_its_body_last():
+    patches = removed_component_patches(_placement(removed=["6502"]), OLDER, CoverageTracker())
+    assert _paths(patches) == [("remove", "/Entities/Entity_[9]")]
+    patches = removed_component_patches(_placement(removed=["6501", "6502"]), OLDER, CoverageTracker())
+    assert _paths(patches)[-1] == ("remove", "/Entities/Entity_[1]/Components/EditorStaticRigidBodyComponent")
+    assert len(patches) == 4
 
 
 def test_a_removed_renderer_and_its_filter_take_the_model_and_its_materials_once():

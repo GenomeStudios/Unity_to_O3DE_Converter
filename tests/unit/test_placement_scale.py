@@ -7,7 +7,8 @@ The proof is one of equivalence. A prefab whose root has the scale S,
 converted as it is, and the same prefab with a root scale of one, converted
 and then patched by a placement that sets S, must hold the same entities:
 the same places, rotations and scales below the root, and the same
-colliders on the same kind of entity.
+collider components on the same entities (the container's included: it
+hosts the colliders of the objects a stretch or a mirror reaches).
 """
 
 import copy
@@ -22,7 +23,8 @@ from tests.harness import run_module_tests
 from integrated_asset_processor import IntegratedAssetProcessor
 from platforms.unity.types import GameObject, Transform
 from targets.o3de.placement_scale import entity_of_transform, placement_scale_patches
-from targets.o3de.prefab_writer import instance_scale_patches
+from integrated_asset_processor import CoverageTracker
+from targets.o3de.prefab_writer import instance_scale_patches, removed_component_patches
 
 HALF = 0.5 ** 0.5
 GUID = "aaaabbbbccccdddd0000111122223333"
@@ -172,15 +174,24 @@ def _strip_ids(value):
     return round(value, 6) + 0.0 if isinstance(value, float) else value
 
 
+KEPT = ("EditorNonUniformScaleComponent", "EditorStaticRigidBodyComponent", "EditorColliderComponent",
+        "EditorMeshColliderComponent")
+
+
+def _kept(components: dict, *more: str) -> dict:
+    """An entity's scale, rigid body and collider components, by key (and
+    the components named in ``more``)."""
+    return {key: component for key, component in components.items()
+            if component.get("$type", key) in KEPT + more}
+
+
 def _shape(prefab: dict) -> dict:
     """What a converted prefab holds, by entity name, without ids: each
-    entity's parent by name, its transform data, and its scale and collider
-    components."""
+    entity's parent by name, its transform data, and its scale, rigid body
+    and collider components; and the container's components of those kinds."""
     names = {alias: entity["Name"] for alias, entity in prefab["Entities"].items()}
     names["ContainerEntity"] = "ContainerEntity"
-    kept = ("EditorNonUniformScaleComponent", "EditorBoxShapeComponent", "EditorSphereShapeComponent",
-            "EditorCapsuleShapeComponent", "EditorShapeColliderComponent", "EditorStaticRigidBodyComponent")
-    shape = {}
+    shape = {"(container)": _strip_ids(_kept(prefab["ContainerEntity"]["Components"], "EditorOnlyEntityComponent"))}
     for entity in prefab["Entities"].values():
         components = entity["Components"]
         transform = components["TransformComponent"]
@@ -193,7 +204,7 @@ def _shape(prefab: dict) -> dict:
         shape[entity["Name"]] = _strip_ids({
             "parent": names.get(transform.get("Parent Entity"), transform.get("Parent Entity")),
             "transform": data,
-            "components": {name: components[name] for name in kept if name in components},
+            "components": _kept(components),
         })
     return shape
 
@@ -239,23 +250,45 @@ def test_one_scale_for_all_axes_patches_only_the_root():
 # WHAT THE PATCHES ARE
 # =============================================================================
 
-def test_a_mirror_moves_the_roots_box_to_an_entity_of_its_own():
-    """PhysX takes no box with a negative side: on the mirrored root entity
-    it would be no collider. The sphere cannot stay beside a scale by axis."""
+def test_a_mirror_moves_the_colliders_to_the_container():
+    """PhysX makes no primitive collider on a mirrored entity, and the
+    mirror reaches every object of the prefab: each collider goes to the
+    container, its centre on the other side. No entity is made."""
     base, sidecar = _convert((1, 1, 1))
     root = sidecar["root_entity"]
     patches = _placed((-1, 1, 1), sidecar)
     removed = [patch["path"] for patch in patches if patch["op"] == "remove"]
-    assert f"/Entities/{root}/Components/EditorBoxShapeComponent" in removed
-    assert f"/Entities/{root}/Components/EditorShapeColliderComponent" in removed
-    added = [patch["value"]["Name"] for patch in patches
-             if patch["op"] == "add" and isinstance(patch["value"], dict) and "Name" in patch["value"]]
-    assert "Stand_Collider_0" in added and "Stand_Collider_1" in added
-    box = next(patch["value"] for patch in patches if isinstance(patch.get("value"), dict)
-               and patch["value"].get("Name") == "Stand_Collider_0")
-    assert box["Components"]["EditorBoxShapeComponent"]["BoxShape"]["Configuration"]["TranslationOffset"] == [-0.5, 0.0, 0.0]
-    assert box["Components"]["TransformComponent"]["Parent Entity"] == root
-    assert box["Id"] not in base["Entities"], "an entity the prefab does not have yet"
+    assert f"/Entities/{root}/Components/EditorColliderComponent_[6500]" in removed
+    assert f"/Entities/{root}/Components/EditorColliderComponent_[13500]" in removed
+    assert f"/Entities/{root}/Components/EditorStaticRigidBodyComponent" in removed, "its last collider went"
+    added = {patch["path"]: patch["value"] for patch in patches if patch["op"] == "add"}
+    box = added["/ContainerEntity/Components/EditorColliderComponent_[6500]"]
+    assert box["ColliderConfiguration"]["Position"] == [-0.5, 0.0, 0.0]
+    assert box["ShapeConfiguration"]["Box"]["Configuration"] == [1.0, 3.0, 2.0]
+    assert "/ContainerEntity/Components/EditorStaticRigidBodyComponent" in added
+    assert added["/ContainerEntity/Components/EditorOnlyEntityComponent/IsEditorOnly"] is False, \
+        "kept in the game with its colliders"
+    assert not any(isinstance(value, dict) and "Name" in value for value in added.values()), "no entity is added"
+
+
+def test_a_mirrored_placement_that_removes_a_collider_takes_it_away_once():
+    """The removal takes the box from where the prefab holds it; the mirror
+    does not move it to the container first, so nothing is removed twice."""
+    base, sidecar = _convert((1, 1, 1))
+    root = sidecar["root_entity"]
+    go = GameObject(file_id="7000", name="Stand", transform=Transform(), is_prefab_instance=True)
+    go.prefab_modifications = [{"target": {"fileID": 400}, "propertyPath": "m_LocalScale.x", "value": -1}]
+    go.prefab_removed_components = [{"fileID": 6500, "guid": GUID, "type": 3}]
+    patches = instance_scale_patches(go, sidecar, 5, lambda line: None) + \
+        removed_component_patches(go, sidecar, CoverageTracker())
+    removed = [patch["path"] for patch in patches if patch["op"] == "remove"]
+    assert len(removed) == len(set(removed)), removed
+    assert f"/Entities/{root}/Components/EditorColliderComponent_[6500]" in removed
+    patched = _apply(base, patches)
+    container = patched["ContainerEntity"]["Components"]
+    assert "EditorColliderComponent_[6500]" not in container, "the removed box does not reach the container"
+    assert "EditorColliderComponent_[13500]" in container, "the sphere moves as before"
+    assert "EditorColliderComponent_[6500]" not in patched["Entities"][root]["Components"]
 
 
 def test_what_hangs_below_the_root_gets_its_place_and_scale():
@@ -415,6 +448,14 @@ def _convert_shelf():
         return maps[SHELF_GUID], maps[GUID], maps.get
 
 
+def _inside(patches: list, inside: str) -> list:
+    """The patches of a nested placement that reach into its prefab: its
+    entities, and the colliders and rigid body its container hosts (its
+    container's own place is the nesting prefab's to patch)."""
+    return [patch for patch in patches if patch["path"].startswith(f"{inside}/Entities/")
+            or patch["path"].startswith(f"{inside}/ContainerEntity/Components/Editor")]
+
+
 def _without_ids(patches: list, prefix: str = "") -> list:
     return [_strip_ids({"op": patch["op"], "path": patch["path"][len(prefix):], "value": patch.get("value")})
             for patch in patches]
@@ -439,16 +480,14 @@ def test_a_stretched_placement_moves_and_stretches_the_prefab_nested_in_it():
     by_path = {patch["path"]: patch.get("value") for patch in patches}
     # Unity (1, 0, 2) stretched to (2, 0, 2); O3DE has it as (x, z, y).
     assert [by_path[f"{container}/Translate/{index}"] for index in range(3)] == [2.0, 2.0, 0.0]
-    in_the_stand = [patch for patch in patches if patch["path"].startswith(f"{inside}/Entities/")]
-    assert _without_ids(in_the_stand, inside) == _without_ids(_placed((2, 1, 1), stand))
+    assert _without_ids(_inside(patches, inside), inside) == _without_ids(_placed((2, 1, 1), stand))
 
 
 def test_a_mirrored_placement_mirrors_the_prefab_nested_in_it():
     shelf, stand, maps = _convert_shelf()
     patches = _placement(500, [(500, "m_LocalScale.x", -1)], shelf, maps)
     inside = f"/Instances/{shelf['nested']['900']['alias']}"
-    in_the_stand = [patch for patch in patches if patch["path"].startswith(f"{inside}/Entities/")]
-    assert _without_ids(in_the_stand, inside) == _without_ids(_placed((-1, 1, 1), stand))
+    assert _without_ids(_inside(patches, inside), inside) == _without_ids(_placed((-1, 1, 1), stand))
 
 
 def test_a_placement_that_moves_the_root_of_a_nested_prefab_patches_its_container():

@@ -50,7 +50,6 @@ from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import matrix3
 from platforms.unity.components.base import ProcessingContext
-from platforms.unity.components.box_collider import refuses_non_uniform_scale
 from targets.o3de.active_state import active_switches, nested_record, state_patches
 from targets.o3de.placement_scale import (
     nested_placement_facts, object_records, placement_scale_patches, resolve_transform_overrides,
@@ -301,12 +300,14 @@ def create_o3de_prefab(worker, root_go: GameObject, all_game_objects: Dict,
     # What this prefab keeps of each prefab placed in it, for the active
     # states of a placement of this one (`active_state.nested_record`).
     worker._nested_records = {}
-    # ContainerEntity uses the root GameObject's name.
+    # ContainerEntity uses the root GameObject's name. It is the top host of
+    # a collider whose object's entity carries a scale by axis.
     prefab_data = {
         "ContainerEntity": create_container_entity(worker, root_go),
         "Entities": {},
         "Instances": {},
     }
+    worker._container = prefab_data["ContainerEntity"]
 
     entity_id_map: Dict[str, str] = {}
 
@@ -422,12 +423,6 @@ def write_entity_map_sidecar(worker,
         "root_entity":          entity_id_map.get(root_go.file_id, ""),
         "container_alias":      "ContainerEntity",
         "entity_aliases":       dict(entity_id_map),
-        # {Unity Transform file id: its GameObject's file id}. An override on
-        # an object's transform names the transform, not the object.
-        # True when the root entity carries a capsule or a sphere itself: the
-        # engine refuses a non-uniform scale beside them, so a prefab that
-        # nests this one stretched cannot hand it one.
-        "root_refuses_non_uniform_scale": refuses_non_uniform_scale(root_go),
         # The root's own scale as Unity stores it (Unity's axes). A placement
         # that sets one axis keeps the others from here.
         "root_scale":           [float(value) for value in root_go.transform.scale],
@@ -467,16 +462,24 @@ def write_entity_map_sidecar(worker,
         # The prefabs placed in this one, each with its own structure: a
         # switch reaches every entity below it, however deep it is nested.
         "nested":               dict(getattr(worker, "_nested_records", None) or {}),
-        # {Unity collider file id: where it was written (`note_emitted`) and its
-        # object}; the objects whose entity got a static rigid body for its
-        # colliders; the components written for what an object shows; and
-        # {Unity Rigidbody file id: its object}. For a placement that removes a
-        # component, switches one off, or sets a rigid body's values.
+        # {Unity collider file id: the entity it was written on (its host:
+        # the object's own, one above it, or "ContainerEntity"), its
+        # component, whether that entity holds a static rigid body, and its
+        # object} (`colliders.ColliderProcessor`); the entities given a
+        # static rigid body for their colliders; the components written for
+        # what an object shows; and {Unity Rigidbody file id: its object}.
+        # For a placement that removes a component, switches one off, or
+        # sets a rigid body's values.
         "collider_owners":      {collider["file_id"]: dict(collider["emitted"], object=go.file_id)
                                  for go in all_game_objects.values() for collider in go.colliders
                                  if collider.get("file_id") and collider.get("emitted")},
-        "static_body_objects":  sorted(go.file_id for go in all_game_objects.values()
-                                       if go.component_data.get("static_body") and go.file_id in entity_id_map),
+        "static_body_entities": sorted({collider["emitted"]["entity"] for go in all_game_objects.values()
+                                        for collider in go.colliders
+                                        if (collider.get("emitted") or {}).get("static_body")}),
+        # Whether the container is editor-only when it holds no collider (the
+        # Meshes tab's setting); one that holds colliders is kept in the game.
+        "container_editor_only": bool((getattr(worker, "_mesh_settings", None) or {})
+                                      .get("prefab_wrapper_editor_only", True)),
         "mesh_components":      {go.file_id: list(go.component_data["mesh_components"])
                                  for go in all_game_objects.values()
                                  if go.component_data.get("mesh_components") and go.file_id in entity_id_map},
@@ -488,6 +491,8 @@ def write_entity_map_sidecar(worker,
         # (`placement_scale.object_records`).
         "objects":              object_records(all_game_objects, entity_id_map,
                                                getattr(worker, "_collision_config_mapping", None)),
+        # {Unity Transform file id: its GameObject's file id}. An override on
+        # an object's transform names the transform, not the object.
         "transform_owners":     {str(transform_id): str(owner)
                                  for transform_id, owner in (transform_map or {}).items()
                                  if str(owner) in entity_id_map},
@@ -889,15 +894,36 @@ def rigidbody_override_patches(modifications: List[Dict], sidecar: Optional[Dict
     return patches
 
 
+def taken_away(go: GameObject, sidecar: Optional[Dict]) -> Tuple[List[str], Dict[str, bool]]:
+    """What a placement takes away from its prefab: the file ids of the
+    components it removes (``m_RemovedComponents``), and ``{file id:
+    switched on}`` for the ones whose ``m_Enabled`` it sets. A light's
+    switch is the lights' own matter (``light_override_patches``)."""
+    removed = [str(reference.get('fileID', '')) for reference in go.prefab_removed_components
+               if isinstance(reference, dict)]
+    lights = (sidecar or {}).get("light_owners") or {}
+    switched = {str((mod.get('target') or {}).get('fileID', '')): str(mod.get('value')) != '0'
+                for mod in go.prefab_modifications if (mod.get('propertyPath') or '').strip() == 'm_Enabled'
+                and str((mod.get('target') or {}).get('fileID', '')) not in lights}
+    return removed, switched
+
+
+def entity_path(alias: str) -> str:
+    """Where an entity of a prefab is in the prefab's file: its container,
+    or one of its entities."""
+    return "/ContainerEntity" if alias == "ContainerEntity" else f"/Entities/{alias}"
+
+
 def removed_component_patches(go: GameObject, sidecar: Optional[Dict], coverage) -> List[Dict]:
     """The patches for what a placement takes away from its prefab: the
     components it removes (``m_RemovedComponents``) and the ones it switches
     off (``m_Enabled`` set to 0). Both are components that are not there in
     O3DE, which has no such switch on a mesh or a collider.
 
-      - a collider: its components leave its entity, or its entity goes
-        when that is the collider's own. The object's static rigid body
-        goes with its last collider;
+      - a collider: its component leaves the entity it was written on (its
+        object's, or the one above that hosts it), and that entity's static
+        rigid body goes with the last collider it holds. (An older run gave
+        some colliders an entity of their own: that entity goes.);
       - a mesh renderer, or the mesh filter beside it: the object's model
         and materials go.
     A component of another kind (a script, an animator) was never written,
@@ -918,13 +944,7 @@ def removed_component_patches(go: GameObject, sidecar: Optional[Dict], coverage)
     owner_of_mesh = dict(sidecar.get("mesh_owners") or {})
     owner_of_mesh.update(sidecar.get("renderer_owners") or {})
 
-    removed = [str(reference.get('fileID', '')) for reference in go.prefab_removed_components
-               if isinstance(reference, dict)]
-    # (A light's switch is the lights' own matter: `light_override_patches`.)
-    lights = sidecar.get("light_owners") or {}
-    switched = {str((mod.get('target') or {}).get('fileID', '')): str(mod.get('value')) != '0'
-                for mod in go.prefab_modifications if (mod.get('propertyPath') or '').strip() == 'm_Enabled'
-                and str((mod.get('target') or {}).get('fileID', '')) not in lights}
+    removed, switched = taken_away(go, sidecar)
     gone = list(dict.fromkeys(removed + [file_id for file_id, enabled in switched.items() if not enabled]))
 
     patches: List[Dict] = []
@@ -933,10 +953,11 @@ def removed_component_patches(go: GameObject, sidecar: Optional[Dict], coverage)
         where = colliders.get(file_id)
         owner = owner_of_mesh.get(file_id)
         if where is not None:
-            if where["own"]:
+            if where.get("own"):
+                # An older run gave the collider an entity of its own.
                 patches.append({"op": "remove", "path": f"/Entities/{where['entity']}"})
             else:
-                patches += [{"op": "remove", "path": f"/Entities/{where['entity']}/Components/{component}"}
+                patches += [{"op": "remove", "path": f"{entity_path(where['entity'])}/Components/{component}"}
                             for component in where["components"]]
             carried.add(file_id)
         elif owner is not None and owner in aliases:
@@ -948,7 +969,12 @@ def removed_component_patches(go: GameObject, sidecar: Optional[Dict], coverage)
         elif _is_unwritten(file_id, sidecar):
             carried.add(file_id)
 
-    # An object left without a collider needs no static rigid body.
+    # An entity left without a collider needs no static rigid body.
+    for host in sidecar.get("static_body_entities") or []:
+        held = {file_id for file_id, where in colliders.items() if where.get("entity") == host}
+        if held and held <= set(gone):
+            patches.append({"op": "remove", "path": f"{entity_path(host)}/Components/EditorStaticRigidBodyComponent"})
+    # (An older run listed the objects whose own entity got one.)
     for object_id in sidecar.get("static_body_objects") or []:
         own = {file_id for file_id, where in colliders.items() if where["object"] == object_id}
         if own and own <= set(gone) and object_id in aliases:
@@ -1092,18 +1118,27 @@ def instance_scale_patches(go: GameObject, sidecar: Optional[Dict], component_id
     # `child_transform_patches` writes what it can.
     inside, further = (inside_transform_overrides(go.prefab_modifications, sidecar, go.name, warn)
                        if sidecar.get("objects") else ({}, {}))
+    # What the placement switches on or off: a collider of an object that
+    # starts switched off stays on its object's entity. The colliders it
+    # removes or switches off are taken from where the prefab holds them
+    # (`removed_component_patches`): the scale does not move them first.
+    switches = active_switches(go.prefab_modifications)
+    removed, switched = taken_away(go, sidecar)
+    gone = set(removed) | {file_id for file_id, enabled in switched.items() if not enabled}
     if not overridden and not inherited:
         if not inside and not further:
             return []
         return placement_scale_patches(stored, sidecar, lambda: generate_component_id(None), warn, go.name,
-                                       overrides=inside, nested_sidecar=nested_sidecar, inner=further)
+                                       overrides=inside, nested_sidecar=nested_sidecar, inner=further,
+                                       switches=switches, gone=gone)
     unity = [overridden.get(axis, stored[index]) * (inherited[index] if inherited else 1.0)
              for index, axis in enumerate("xyz")]
     scale = (unity[0], unity[2], unity[1])                       # O3DE's axes
     # What the new scale means for the objects below the root, for every
     # object's colliders and for the placements nested in the prefab.
     carried = placement_scale_patches(unity, sidecar, lambda: generate_component_id(None), warn, go.name,
-                                      overrides=inside, nested_sidecar=nested_sidecar, inner=further)
+                                      overrides=inside, nested_sidecar=nested_sidecar, inner=further,
+                                      switches=switches, gone=gone)
 
     if not sidecar.get("root_entity"):
         if max(scale) - min(scale) < 0.0001 and scale[0] > 0.0:
@@ -1132,9 +1167,11 @@ def instance_non_uniform_scale_patches(scale, sidecar: Optional[Dict], component
         warn(f"Non-uniform scale on nested instance '{instance_name}' {tuple(scale)} not emitted — "
              f"the source prefab's entity map is not known.")
         return []
-    # With the prefab's objects known, the root's capsule or sphere moves to
-    # an entity of its own and the objects below follow the scale
-    # (`placement_scale`). Without them, neither can be done:
+    # With the prefab's objects known, the objects below follow the scale and
+    # the colliders of a scaled object move to the entity above that carries
+    # none (`placement_scale`). Without them neither can be done, and an
+    # older run's entity map may say its root carries a capsule or sphere
+    # shape collider, which the engine refuses beside a non-uniform scale:
     carries = bool((sidecar or {}).get("objects"))
     if not carries and (sidecar or {}).get("root_refuses_non_uniform_scale"):
         warn(f"Non-uniform scale on nested instance '{instance_name}' {tuple(scale)} not emitted — "
@@ -1551,6 +1588,10 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
         # only. Unity scales everything below as well: the parser has carried
         # it down to the objects below already (`platforms.unity.scale_carry`).
 
+    # In the file's entities before its children are written: a child's
+    # collider may go on it (`colliders.host_of`).
+    entities_dict[entity_id] = entity
+
     # Component Processors — emit phase (mesh, material, physics, …).
     # Each processor runs in WEIGHT order and may add child entities.
     ctx = ProcessingContext(
@@ -1567,6 +1608,8 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
                                   make_bare_entity(worker, eid, name, parent)),
         log                   = worker.log,
         stats                 = worker.stats,
+        container             = getattr(worker, "_container", None),
+        inactive_ids          = getattr(worker, "_inactive_ids", set()),
     )
 
     # For the conversion trace: which processor added which component or
@@ -1576,13 +1619,13 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
     child_owner: Dict[str, str] = {}
     transform_modified_by = ""
 
-    collider_child_ids: List[str] = []
+    made_child_ids: List[str] = []
     for processor in worker.component_processors:
         keys_before = set(entity["Components"])
         transform_before = json.dumps(entity["Components"]["TransformComponent"], sort_keys=True) \
             if trace is not None else ""
         child_ids = processor.emit(go, entity, ctx)
-        collider_child_ids.extend(child_ids)
+        made_child_ids.extend(child_ids)
         if trace is not None:
             owner = type(processor).__name__
             for key in set(entity["Components"]) - keys_before:
@@ -1596,7 +1639,7 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
         trace.record_entity(go, entity, transform_rule, component_owner, child_owner,
                             transform_modified_by)
 
-    # Child entities: GO children + any collider sub-entities.
+    # Child entities: GO children + any a processor made (a spot light's).
     child_order: List[str] = []
     for child_id in go.children_ids:
         if child_id in all_game_objects:
@@ -1609,15 +1652,15 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
             if child_entity_id:
                 child_order.append(child_entity_id)
 
-    child_order.extend(collider_child_ids)
+    child_order.extend(made_child_ids)
 
-    # The entities the processors made beside this one (a collider or a
-    # light on a child), for the entity map; and the object's active state.
-    if collider_child_ids:
-        getattr(worker, "_extra_entities", {}).setdefault(go.file_id, []).extend(collider_child_ids)
+    # The entities the processors made beside this one (a light on a
+    # child), for the entity map; and the object's active state.
+    if made_child_ids:
+        getattr(worker, "_extra_entities", {}).setdefault(go.file_id, []).extend(made_child_ids)
     if go.file_id in getattr(worker, "_inactive_ids", ()):
         mark_inactive(entity)
-        for child_id in collider_child_ids:
+        for child_id in made_child_ids:
             mark_inactive(entities_dict[child_id])
 
     if child_order:
@@ -1627,5 +1670,4 @@ def create_entity_recursive(worker, go: GameObject, all_game_objects: Dict,
             "Child Entity Order": child_order,
         }
 
-    entities_dict[entity_id] = entity
     return entity_id

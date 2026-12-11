@@ -338,8 +338,8 @@ def uncovered_in_prefab(prefab_file: Path, record: dict) -> List[str]:
             continue
         traced = traced_entities.get(entity_id)
         if traced is None:
-            # Entities a processor made for an extra collider are traced under
-            # the entity that owns them.
+            # Entities a processor made beside an object's (a spot light's) are
+            # traced under the entity that owns them.
             if any(entity_id == child["entity_id"]
                    for e in traced_entities.values() for child in e["child_entities"]):
                 continue

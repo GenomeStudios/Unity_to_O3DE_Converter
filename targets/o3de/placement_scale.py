@@ -10,18 +10,20 @@ written for the root's own scale, and O3DE makes less of another one:
 
   - a scale that differs by axis sits in a component on the root entity and
     reaches nothing below it (``platforms.unity.scale_carry``);
-  - PhysX takes no box with a negative side, so a box on an entity that is
-    now mirrored is no collider at all;
-  - the engine refuses a capsule or a sphere beside a scale by axis.
+  - a primitive collider on an entity with a scale by axis becomes the
+    engine's convex approximation, and under a mirror no shape at all.
 
 So a placement whose scale is not the prefab's own patches the placed prefab
 as if it had been written for that scale:
 
   - every object below the root gets the place, rotation and scale the scale
     carry gives it under the new root scale;
-  - every object's box, sphere and capsule colliders are written again for
-    the scale their entity now has, on the entity or on one of their own, and
-    the difference to what the prefab holds becomes patches.
+  - every object's box, sphere and capsule colliders are laid out again by
+    the collider writer's rules for the scale their entity now has: one whose
+    entity gains a scale by axis moves to the entity above that carries none
+    (the container, under a stretched or mirrored placement), and the
+    difference to what the prefab holds becomes patches of components. No
+    entity is made for a collider.
 
 The same goes for what a placement sets on a transform *inside* its prefab:
 a trigger box sized to its room, a lamp's light turned, a drawer pulled
@@ -44,22 +46,13 @@ from __future__ import annotations
 
 import copy
 import json
-import re
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import matrix3
-from platforms.unity.components.base import ProcessingContext
-from platforms.unity.components.box_collider import BoxColliderProcessor
-from platforms.unity.components.capsule_collider import CapsuleColliderProcessor
-from platforms.unity.components.sphere_collider import SphereColliderProcessor
+from platforms.unity.components import colliders
 from platforms.unity.scale_carry import carry_scales_down
 from platforms.unity.types import GameObject, Transform
-from targets.o3de.active_state import states, structure_of
-
-# The components a box, a sphere or a capsule collider is made of, on its entity.
-SHAPE_COMPONENTS = ('EditorBoxShapeComponent', 'EditorSphereShapeComponent', 'EditorCapsuleShapeComponent',
-                    'EditorShapeColliderComponent')
-SHAPE_COLLIDERS = ('BoxCollider', 'SphereCollider', 'CapsuleCollider')
+from targets.o3de.active_state import states, structure_of, switched
 
 SCALE_COMPONENT = 'EditorNonUniformScaleComponent'
 
@@ -83,7 +76,8 @@ def object_records(game_objects: Dict, entity_id_map: Dict[str, str],
       - ``mesh_stretch``, ``light_turn``: what the writer worked into its
         entity's transform beside the object's own;
       - ``colliders``: its colliders as parsed, each with where it was
-        written; ``collision``: its collision layer and group."""
+        written; ``collision``: its collision layer and group; ``dynamic``:
+        whether it has a dynamic rigid body, which keeps its colliders."""
     records: Dict[str, Dict] = {}
     for go in game_objects.values():
         if go.file_id not in entity_id_map and not go.is_prefab_instance:
@@ -101,6 +95,7 @@ def object_records(game_objects: Dict, entity_id_map: Dict[str, str],
             "light_turn":   bool(go.component_data.get("light_turns_entity")),
             "colliders":    json.loads(json.dumps(go.colliders)),
             "collision":    (collision_config or {}).get(str(go.file_id)),
+            "dynamic":      bool(go.has_rigidbody),
         }
     return records
 
@@ -204,13 +199,15 @@ def placement_scale_patches(root_scale, sidecar: Optional[Dict], generate_compon
                             overrides: Optional[Dict[str, Dict[str, float]]] = None,
                             written_scale=None, prefix: str = "",
                             nested_sidecar: Optional[Callable[[str], Optional[Dict]]] = None,
-                            inner: Optional[Dict[str, Dict[str, Dict[str, float]]]] = None) -> List[Dict]:
+                            inner: Optional[Dict[str, Dict[str, Dict[str, float]]]] = None,
+                            switches: Optional[Dict[str, bool]] = None,
+                            gone: Optional[Set[str]] = None) -> List[Dict]:
     """The patches that make a placed prefab what it would be had it been
     written for ``root_scale`` (Unity's axes) instead of its root's own,
     and with the transform values of ``overrides`` in place: the transforms
-    of the objects below the root, every object's shape colliders, and the
-    placements nested in it. The root entity's own scale is not among them
-    (``prefab_writer.instance_scale_patches`` writes it).
+    of the objects below the root, every object's primitive colliders, and
+    the placements nested in it. The root entity's own scale is not among
+    them (``prefab_writer.instance_scale_patches`` writes it).
 
       ``overrides``       {id of an object, or of a placement nested in the
                           prefab: {Unity property path: value}}
@@ -223,6 +220,14 @@ def placement_scale_patches(root_scale, sidecar: Optional[Dict], generate_compon
                           prefabs nested in this one
       ``inner``           overrides of transforms further inside a nested
                           placement (``resolve_transform_overrides``)
+      ``switches``        the placement's own ``m_IsActive`` overrides
+                          (``active_state.active_switches``): a collider of
+                          an object that starts switched off stays on its
+                          object's entity
+      ``gone``            the file ids of the colliders the placement
+                          removes or switches off: they are taken from where
+                          the prefab holds them (``prefab_writer.
+                          removed_component_patches``), and left alone here
 
     Empty when the prefab's entity map holds no ``objects`` (an older run),
     or when nothing comes out differently."""
@@ -237,20 +242,27 @@ def placement_scale_patches(root_scale, sidecar: Optional[Dict], generate_compon
         return []
 
     stored = list(written_scale or sidecar.get("root_scale") or [1.0, 1.0, 1.0])
-    if _is_one_positive_number(stored) and _is_one_positive_number(root_scale) and not overrides and not inner:
-        return []                   # the engine passes such a scale down itself, and no collider minds it
+    # The engine passes a scale that is one positive number down itself; only
+    # a collider on the container stands outside the root and misses it.
+    on_container = any((collider.get("emitted") or {}).get("entity") == "ContainerEntity"
+                       for record in records.values() for collider in record["colliders"])
+    if (_is_one_positive_number(stored) and _is_one_positive_number(root_scale) and not overrides and not inner
+            and not on_container):
+        return []
     written = _carried(records, root_id, stored, {})
     wanted = _carried(records, root_id, root_scale, overrides)
-    fresh = _fresh_aliases(sidecar)
-    # The entities the prefab's file has start inactive: one written anew
-    # here starts as the one it replaces.
-    started = states(structure_of(sidecar))
+    # Which objects start active: in the prefab's file, and in this placement.
+    structure = structure_of(sidecar)
+    started = states(structure)
+    placed = states(switched(structure, switches)[0]) if switches else started
 
     patches: List[Dict] = []
     left_behind = []
+    fields_before: Dict[str, Dict] = {}
+    fields_after: Dict[str, Dict] = {}
     for object_id, record in records.items():
-        before = _entity_fields(written[object_id], record)
-        after = _entity_fields(wanted[object_id], record)
+        before = fields_before[object_id] = _entity_fields(written[object_id], record)
+        after = fields_after[object_id] = _entity_fields(wanted[object_id], record)
         if record["placement"]:
             nested = _nested_patches(prefix, (sidecar.get("nested") or {}).get(object_id), record,
                                      written[object_id], before, wanted[object_id], after,
@@ -262,12 +274,10 @@ def placement_scale_patches(root_scale, sidecar: Optional[Dict], generate_compon
                 patches += nested
             continue
         alias = aliases.get(object_id)
-        if alias is None:
-            continue
-        if object_id != root_id:
+        if alias is not None and object_id != root_id:
             patches += _transform_patches(prefix, alias, before, after, generate_component_id)
-        patches += _collider_patches(prefix, alias, record, written[object_id], before, wanted[object_id], after,
-                                     generate_component_id, fresh, not started.get(f"Entities/{alias}", True))
+    patches += _collider_patches(prefix, sidecar, root_id, fields_before, fields_after, started, placed,
+                                 generate_component_id, warn, placement_name, gone or set())
     if left_behind:
         warn(f"The placement '{placement_name}' moves or scales placements nested in its prefab "
              f"({', '.join(sorted(set(left_behind))[:4])}) whose prefab's entity map is not known: "
@@ -426,83 +436,142 @@ def _transform_patches(prefix: str, alias: str, before: Dict, after: Dict,
 
 
 # =============================================================================
-# AN OBJECT'S SHAPE COLLIDERS
+# THE COLLIDERS
 # =============================================================================
 
-def _collider_patches(prefix: str, alias: str, record: Dict, go_before: GameObject, before: Dict,
-                      go_after: GameObject, after: Dict, generate_component_id: Callable[[], int],
-                      fresh: Callable[[], str], inactive: bool) -> List[Dict]:
-    """The patches that turn an object's shape colliders from what the
-    prefab holds into what its entity's new scale takes: the collider
-    processors write them for both, and what differs is patched."""
-    from targets.o3de import prefab_writer as writer
+def _collider_patches(prefix: str, sidecar: Dict, root_id: str, before: Dict[str, Dict], after: Dict[str, Dict],
+                      started: Dict[str, bool], placed: Dict[str, bool],
+                      generate_component_id: Callable[[], int], warn: Callable[[str], None],
+                      placement_name: str, gone: Set[str]) -> List[Dict]:
+    """The patches that move the placed prefab's colliders from where the
+    prefab holds them to where this placement puts them.
+
+    A collider whose object's entity gains a scale by axis goes to the
+    entity above that carries none (the container, under a stretched or
+    mirrored placement), and comes back to its object when the scale goes;
+    one that stays is written again for its entity's new frame. An entity
+    gains its static rigid body with its first collider and loses it with
+    its last, and a container that holds colliders is kept in the game.
+    Both sides are laid out by the collider writer's own rules
+    (``collider_layout``): what differs is patched, and nothing else."""
+    records = sidecar.get("objects") or {}
+    if not any(record["colliders"] for record in records.values()):
+        return []
+    if "static_body_entities" not in sidecar:
+        warn(f"The placement '{placement_name}' scales a prefab converted before colliders were "
+             f"components: its colliders keep their place. Convert that prefab again.")
+        return []
+    aliases = sidecar.get("entity_aliases") or {}
+    held_before, bodies_before = collider_layout(records, aliases, root_id, before, started, gone)
+    held_after, bodies_after = collider_layout(records, aliases, root_id, after, placed, gone)
+
+    def components(host: str) -> str:
+        return f"{prefix}{'/ContainerEntity' if host == 'ContainerEntity' else f'/Entities/{host}'}/Components"
 
     patches: List[Dict] = []
-    written_alias = {f"{record['name']}_Collider_{collider.get('global_index', 0)}": collider["emitted"]["entity"]
-                     for collider in record["colliders"] if (collider.get("emitted") or {}).get("own")}
-
-    if any(collider["type"] in SHAPE_COLLIDERS and not collider.get("off") for collider in record["colliders"]):
-        own_before, beside_before = _shapes_written(alias, record, go_before, before, generate_component_id)
-        own_after, beside_after = _shapes_written(alias, record, go_after, after, generate_component_id)
-
-        for component in SHAPE_COMPONENTS:
-            path = f"{prefix}/Entities/{alias}/Components/{component}"
-            if component in own_after and not _same(own_before.get(component), own_after[component]):
-                patches.append({"op": "add", "path": path, "value": own_after[component]})
-            elif component in own_before and component not in own_after:
-                patches.append({"op": "remove", "path": path})
-
-        for name, entity in beside_after.items():
-            if _same(beside_before.get(name), entity):
-                continue
-            entity = dict(entity, Id=written_alias.get(name) or fresh())
-            if inactive:
-                writer.mark_inactive(entity)
-            patches.append({"op": "add", "path": f"{prefix}/Entities/{entity['Id']}", "value": entity})
-        for name in beside_before:
-            if name not in beside_after and name in written_alias:
-                patches.append({"op": "remove", "path": f"{prefix}/Entities/{written_alias[name]}"})
-
-    # A mesh collider on an entity of its own carries its object's scale by axis.
-    if not _same(before["non_uniform"], after["non_uniform"]):
-        for collider in record["colliders"]:
-            where = collider.get("emitted") or {}
-            if collider["type"] != 'MeshCollider' or not where.get("own"):
-                continue
-            path = f"{prefix}/Entities/{where['entity']}/Components/{SCALE_COMPONENT}"
-            if after["non_uniform"] is None:
-                patches.append({"op": "remove", "path": path})
-            else:
-                patches.append({"op": "add", "path": path, "value": writer.non_uniform_scale_component(
-                    generate_component_id(), after["non_uniform"])})
+    for host, key in held_before:
+        if (host, key) not in held_after:
+            patches.append({"op": "remove", "path": f"{components(host)}/{key}"})
+    for (host, key), component in held_after.items():
+        if not _same(held_before.get((host, key)), component):
+            patches.append({"op": "add", "path": f"{components(host)}/{key}",
+                            "value": dict(component, Id=generate_component_id())})
+    for host in sorted(bodies_after - bodies_before):
+        patches.append({"op": "add", "path": f"{components(host)}/{colliders.STATIC_BODY}",
+                        "value": {"$type": colliders.STATIC_BODY, "Id": generate_component_id()}})
+    for host in sorted(bodies_before - bodies_after):
+        patches.append({"op": "remove", "path": f"{components(host)}/{colliders.STATIC_BODY}"})
+    # A container that holds colliders is kept in the game (`colliders.keep_in_game`).
+    editor_only = bool(sidecar.get("container_editor_only", True))
+    was, now = (editor_only and "ContainerEntity" not in bodies for bodies in (bodies_before, bodies_after))
+    if was != now:
+        patches.append({"op": "add", "path": f"{components('ContainerEntity')}/{colliders.EDITOR_ONLY}/IsEditorOnly",
+                        "value": now})
     return patches
 
 
-def _shapes_written(alias: str, record: Dict, go: GameObject, fields: Dict,
-                    generate_component_id: Callable[[], int]) -> Tuple[Dict, Dict[str, Dict]]:
-    """What the collider processors write for an object's boxes, spheres
-    and capsules when its entity has the scale of ``fields``: the components
-    on the object's own entity, and the entities made beside it, by name."""
-    from targets.o3de import prefab_writer as writer
+def collider_layout(records: Dict[str, Dict], aliases: Dict[str, str], root_id: str,
+                    fields: Dict[str, Dict], active: Dict[str, bool],
+                    gone: Optional[Set[str]] = None) -> Tuple[Dict[Tuple[str, str], Dict], set]:
+    """Where the colliders of a prefab's objects go when the objects'
+    entities have ``fields`` (``_entity_fields``) and start active as
+    ``active`` says (``active_state.states``): ``{(host, component key):
+    the primitive's component}``, and the hosts that hold a static rigid
+    body. A host is an entity alias or ``ContainerEntity``. The colliders
+    named in ``gone`` (a placement takes them away) are left out.
 
-    entity = {"Id": alias, "Name": go.name, "Components": {}}
-    if fields["non_uniform"] is not None:
-        entity["Components"][SCALE_COMPONENT] = writer.non_uniform_scale_component(0, fields["non_uniform"])
-    beside: Dict[str, Dict] = {}
-    numbers = iter(range(1, 1000))
-    context = ProcessingContext(
-        material_mapping={}, mesh_mapping={}, fbx_material_labels={}, collider_pxmesh_mapping={},
-        entities_dict=beside, entity_id_map={},
-        generate_component_id=generate_component_id,
-        generate_entity_id=lambda: f"beside:{next(numbers)}",
-        make_bare_entity=lambda entity_id, name, parent: writer.make_bare_entity(None, entity_id, name, parent),
-        log=lambda line: None, stats={},
-        collision_config={str(go.file_id): record["collision"]} if record.get("collision") else {},
-    )
-    for processor in (BoxColliderProcessor(), SphereColliderProcessor(), CapsuleColliderProcessor()):
-        processor.emit(go, entity, context)
-    own = {name: component for name, component in entity["Components"].items() if name in SHAPE_COMPONENTS}
-    return own, {made["Name"]: made for made in beside.values()}
+    The rules are the collider writer's (``colliders.host_of``, with the
+    same shape and carrying functions); a mesh collider stays on its
+    object's entity and is counted for that entity's body only."""
+    object_of = {alias: object_id for object_id, alias in aliases.items()}
+    held: Dict[Tuple[str, str], Dict] = {}
+    bodies = set()
+    for object_id, record in records.items():
+        own = aliases.get(object_id)
+        if record["placement"] or own is None:
+            continue
+        for collider in record["colliders"]:
+            if collider.get("off") or collider.get("file_id") in (gone or ()):
+                continue
+            if collider["type"] not in colliders.PRIMITIVE_TYPES:
+                if not record.get("dynamic"):
+                    bodies.add(own)
+                continue
+            host, chain = _host(object_id, records, aliases, fields, active)
+            scaled_entity = host == own and fields[object_id]["non_uniform"] is not None
+            scale = _object_scale(fields[object_id], record) if host != own else [1.0, 1.0, 1.0]
+            centre, turn, shape = colliders.primitive_shape(collider, scale)
+            if scaled_entity:
+                centre, shape = colliders.without_stretch(centre, shape, record["mesh_stretch"] or None)
+            centre, turn, factor = colliders.carried(
+                centre, turn, 1.0, [_written_transform(link, root_id, fields) for link in chain])
+            held[(host, colliders.component_key(object_id, collider))] = colliders.primitive_component(
+                collider, centre, turn, colliders.scaled(shape, factor), record.get("collision"), 0, scaled_entity)
+            if host == "ContainerEntity" or not records[object_of[host]].get("dynamic"):
+                bodies.add(host)
+    return held, bodies
+
+
+def _host(object_id: str, records: Dict[str, Dict], aliases: Dict[str, str], fields: Dict[str, Dict],
+          active: Dict[str, bool]) -> Tuple[str, List[str]]:
+    """The entity an object's primitive collider goes on, and the objects
+    its place is carried through to get there (``colliders.host_of``)."""
+    own = aliases[object_id]
+    if (fields[object_id]["non_uniform"] is None or records[object_id].get("dynamic")
+            or not active.get(f"Entities/{own}", True)):
+        return own, []
+    chain: List[str] = []
+    current = object_id
+    while fields[current]["non_uniform"] is not None:
+        chain.append(current)
+        parent = records[current]["parent"]
+        if parent is None:
+            return "ContainerEntity", chain
+        if parent not in records or records[parent]["placement"] or parent not in aliases or len(chain) > 256:
+            return own, []
+        current = parent
+    return aliases[current], chain
+
+
+def _object_scale(fields: Dict, record: Dict) -> List[float]:
+    """The scale Unity gives an object's colliders in its entity's frame:
+    the entity's scale by axis without the model's own stretch
+    (``colliders.object_scale``)."""
+    stretch = record["mesh_stretch"] or [1.0, 1.0, 1.0]
+    return [float(value) / float(factor) for value, factor in zip(fields["non_uniform"], stretch)]
+
+
+def _written_transform(object_id: str, root_id: str, fields: Dict[str, Dict]) -> Tuple[List[float], List[float], float]:
+    """An object's entity's move, turn and even scale as the writer puts
+    them into its TransformComponent: the root's place and turn are left to
+    its container, and a turn or an even scale too small to write is none
+    (``prefab_writer.create_entity_recursive``)."""
+    field = fields[object_id]
+    even = field["uniform"] if field["uniform"] is not None and abs(field["uniform"] - 1.0) > 0.0001 else 1.0
+    if object_id == root_id:
+        return [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], even
+    turn = field["rotate"] if any(abs(value) > 0.0001 for value in field["rotate"]) else [0.0, 0.0, 0.0]
+    return list(field["translate"]), list(turn), even
 
 
 # =============================================================================
@@ -527,18 +596,3 @@ def _same(a, b) -> bool:
 def _is_one_positive_number(scale) -> bool:
     """Whether a scale is the same positive number on every axis."""
     return min(scale) > 0.0 and max(scale) - min(scale) < 1e-4
-
-
-def _fresh_aliases(sidecar: Dict) -> Callable[[], str]:
-    """A source of entity aliases the placed prefab does not use."""
-    used = [str(alias) for alias in (sidecar.get("entity_aliases") or {}).values()]
-    used += [str(alias) for made in (sidecar.get("extra_entities") or {}).values() for alias in made]
-    used += [str(where.get("entity", "")) for where in (sidecar.get("collider_owners") or {}).values()]
-    numbers = [int(number) for alias in used for number in re.findall(r"^Entity_\[(\d+)\]$", alias)]
-    state = {"next": max(numbers, default=0) + 1}
-
-    def fresh() -> str:
-        alias = f"Entity_[{state['next']}]"
-        state["next"] += 1
-        return alias
-    return fresh

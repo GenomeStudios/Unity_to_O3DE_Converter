@@ -17,10 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tests.harness import run_module_tests
 from platforms.unity.components.base import ProcessingContext
-from platforms.unity.components.box_collider import (
-    _write_box_shape, _apply_collision_config,
-)
-from platforms.unity.components.sphere_collider import _write_sphere_shape
+from platforms.unity.components.colliders import ColliderProcessor, apply_collision
 from integrated_asset_processor import IntegratedAssetProcessor
 
 
@@ -39,12 +36,20 @@ def _ctx(collision_config) -> ProcessingContext:
     )
 
 
+def _written(go, ctx, collider) -> dict:
+    """The ColliderConfiguration the collider processor writes for one
+    collider of an object on an unscaled entity."""
+    entity = {"Id": "Entity_[1]", "Name": go.name, "Components": {
+        "TransformComponent": {"Parent Entity": "ContainerEntity", "Transform Data": {"Translate": [0, 0, 0]}}}}
+    go.colliders = [dict(collider, global_index=0, file_id="6500")]
+    go.has_rigidbody, go.component_data, go.mesh_guid = False, {}, ""
+    ColliderProcessor().emit(go, entity, ctx)
+    component = next(c for c in entity["Components"].values() if c.get("$type") == "EditorColliderComponent")
+    return component['ColliderConfiguration']
+
+
 def _box(go, ctx) -> dict:
-    components: dict = {}
-    collider = {"type": "BoxCollider", "center": (0, 0, 0),
-                "size": (1, 1, 1), "is_trigger": False}
-    _write_box_shape(components, collider, go, ctx)
-    return components['EditorShapeColliderComponent']['ColliderConfiguration']
+    return _written(go, ctx, {"type": "BoxCollider", "center": (0, 0, 0), "size": (1, 1, 1), "is_trigger": False})
 
 
 def _proc(settings) -> IntegratedAssetProcessor:
@@ -64,11 +69,9 @@ def test_box_collider_stamps_layer_and_group():
 
 def test_sphere_collider_path_also_stamps():
     ctx = _ctx({"7": {"layer": 3, "group": None}})
-    components: dict = {}
     collider = {"type": "SphereCollider", "center": (0, 0, 0),
                 "radius": 0.5, "is_trigger": False}
-    _write_sphere_shape(components, collider, SimpleNamespace(file_id="7", name="Ball"), ctx)
-    cc = components['EditorShapeColliderComponent']['ColliderConfiguration']
+    cc = _written(SimpleNamespace(file_id="7", name="Ball"), ctx, collider)
     assert cc['CollisionLayer'] == {'Index': 3}
     assert 'CollisionGroupId' not in cc        # group None → unset
 
@@ -90,8 +93,7 @@ def test_layer_zero_is_stamped_not_skipped():
 
 def test_apply_helper_ignores_empty_group_string():
     cfg = {'MaterialSlots': {'Slots': [{'Name': 'Entire object'}]}}
-    ctx = _ctx({"1": {"layer": None, "group": ""}})
-    _apply_collision_config(cfg, SimpleNamespace(file_id="1", name="X"), ctx)
+    apply_collision(cfg, {"layer": None, "group": ""})
     assert 'CollisionLayer' not in cfg and 'CollisionGroupId' not in cfg
 
 

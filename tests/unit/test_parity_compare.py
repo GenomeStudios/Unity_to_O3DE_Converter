@@ -558,6 +558,128 @@ def test_two_prefabs_of_one_name_get_a_cell_each():
         assert recipe["instances"][0]["cell"] != recipe["instances"][1]["cell"]
 
 
+# =============================================================================
+# WHICH O3DE SHAPE IS WHICH UNITY COLLIDER
+# =============================================================================
+
+_IDENTITY_ROWS = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+
+class _ShapeRecord:
+    """The probe's collider geometry, by shape key."""
+
+    def __init__(self, points_by_key):
+        self.points_by_key = points_by_key
+
+    def collider_positions(self, key):
+        return self.points_by_key[key]
+
+    def collider_indices(self, key):
+        return np.zeros((0,), dtype=np.int64)
+
+
+class _ShapeCycle:
+    """As much of a cycle as ``report.collider_pairs`` reads: entities with
+    their parents and shapes, nothing drawn."""
+
+    tolerance = {"geometry_mm": 1.0}
+    tolerance_m = 0.001
+
+    def __init__(self, entities, points_by_key):
+        self.record = _ShapeRecord(points_by_key)
+        self.by_id = {entity["id"]: entity for entity in entities}
+        self.children = {}
+        for entity in entities:
+            self.children.setdefault(entity["parent"], []).append(entity)
+
+    def draw(self, *_):
+        pass
+
+
+def _entity(entity_id, parent, keys, name=None):
+    shapes = [{"key": key, "bodyWorld": _IDENTITY_ROWS, "localPosition": [0.0, 0.0, 0.0],
+               "localRotation": [0.0, 0.0, 0.0, 1.0]} for key in keys]
+    return {"id": entity_id, "parent": parent, "name": name or entity_id,
+            "prefab": {"alias": entity_id}, "colliders": shapes}
+
+
+def _unity_box(center, size, enabled=True):
+    return {"type": "Box", "center": list(center), "size": list(size), "enabled": enabled}
+
+
+def _o3de_box(center_unity, size_unity):
+    """A box shape's corners where the converter should put a Unity box (O3DE axes)."""
+    from records import box_corners
+    return cmp.unity_points_to_o3de(box_corners(center_unity, size_unity))
+
+
+def _pairs(objects, entities, points_by_key, matched):
+    cycle = _ShapeCycle(entities, points_by_key)
+    container = cycle.by_id["container"]
+    frames = {item["index"]: np.identity(4) for item in objects}
+    return report.collider_pairs(cycle, objects, {index: (cycle.by_id[entity_id], {})
+                                                  for index, entity_id in matched.items()},
+                                 frames, container, np.identity(4))
+
+
+def test_shapes_on_one_entity_pair_by_place_not_by_order():
+    """A desk's boxes on its own entity, in an order its components do not fix."""
+    boxes = [((0.0, 0.5, 0.0), (2.0, 0.1, 1.0)), ((-0.9, 0.25, 0.0), (0.1, 0.5, 1.0)),
+             ((0.9, 0.25, 0.0), (0.1, 0.5, 1.0))]
+    objects = [{"index": 0, "colliders": [_unity_box(*box) for box in boxes]}]
+    keys = {f"k{n}": _o3de_box(*boxes[n]) for n in (2, 0, 1)}
+    entities = [_entity("container", "", []), _entity("desk", "container", list(keys))]
+    paired = _pairs(objects, entities, keys, {0: "desk"})[0]
+    assert paired["left_over"] == 0
+    for place, box in enumerate(boxes):
+        assert np.allclose(paired["shapes"][place], _o3de_box(*box)), place
+
+
+def test_a_collider_hosted_above_its_object_is_found_there():
+    """A stretched object's box sits on the entity above it (or the
+    container); a second object's box on its own entity stays its own."""
+    box_a, box_b = ((0.0, 0.0, 3.0), (1.0, 1.0, 1.0)), ((5.0, 0.0, 0.0), (1.0, 2.0, 1.0))
+    objects = [{"index": 0, "colliders": []},
+               {"index": 1, "colliders": [_unity_box(*box_a)]},
+               {"index": 2, "colliders": [_unity_box(*box_b)]}]
+    keys = {"on_root": _o3de_box(*box_a), "on_b": _o3de_box(*box_b)}
+    entities = [_entity("container", "", []), _entity("root", "container", ["on_root"]),
+                _entity("a", "root", []), _entity("b", "root", ["on_b"])]
+    pairs = _pairs(objects, entities, keys, {0: "root", 1: "a", 2: "b"})
+    assert np.allclose(pairs[1]["shapes"][0], keys["on_root"])
+    assert np.allclose(pairs[2]["shapes"][0], keys["on_b"])
+    assert all(paired["left_over"] == 0 for paired in pairs.values())
+
+
+def test_the_containers_colliders_count_and_a_stray_one_is_left_over_on_the_root():
+    box = ((0.0, 1.0, 0.0), (1.0, 1.0, 1.0))
+    objects = [{"index": 0, "colliders": []}, {"index": 1, "colliders": [_unity_box(*box)]}]
+    keys = {"hosted": _o3de_box(*box), "stray": _o3de_box((9.0, 9.0, 9.0), (1.0, 1.0, 1.0))}
+    entities = [_entity("container", "", ["hosted", "stray"]), _entity("root", "container", []),
+                _entity("leg", "root", [])]
+    pairs = _pairs(objects, entities, keys, {0: "root", 1: "leg"})
+    assert np.allclose(pairs[1]["shapes"][0], keys["hosted"])
+    assert pairs[0]["left_over"] == 1 and pairs[1]["left_over"] == 0
+
+
+def test_an_older_collider_entity_pairs_by_its_name_and_a_switched_off_collider_by_what_is_left():
+    """The older form: a collider entity named after its place. A shape left
+    on the object's entity stands for its switched-off collider."""
+    first, second = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)), ((0.0, 2.0, 0.0), (1.0, 1.0, 1.0))
+    objects = [{"index": 0, "colliders": [_unity_box(*first, enabled=False), _unity_box(*second)]}]
+    keys = {"named": _o3de_box(*second), "stray": _o3de_box(*first)}
+    entities = [_entity("container", "", []), _entity("crate", "container", ["stray"]),
+                _entity("crate_c1", "crate", ["named"], name="Crate_Collider_1")]
+    cycle = _ShapeCycle(entities, keys)
+    pairs = report.collider_pairs(cycle, objects, {0: (cycle.by_id["crate"],
+                                                       {"child_entities": [{"entity_id": "crate_c1"}]})},
+                                  {0: np.identity(4)}, cycle.by_id["container"], np.identity(4))
+    assert np.allclose(pairs[0]["shapes"][1], keys["named"])
+    assert np.allclose(pairs[0]["shapes"][0], keys["stray"]), "a shape where Unity's collider is off"
+    elements = report.collider_elements(cycle, objects[0], pairs[0])
+    assert [element["status"] for element in elements] == ["fail", "pass"]
+
+
 def test_a_cell_is_as_large_as_its_prefab_needs():
     assert [level_bake.cell_side(radius) for radius in (0.0, 1.0, 1.1, 3.0, 26.5, 804.6)] == [
         4.0, 4.0, 8.0, 8.0, 64.0, 2048.0]

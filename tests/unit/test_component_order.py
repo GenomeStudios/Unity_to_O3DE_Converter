@@ -81,7 +81,7 @@ BoxCollider:
 """
 
 
-def test_the_objects_own_entity_gets_the_collider_unity_lists_first():
+def test_the_colliders_are_written_in_the_order_unity_lists_them():
     with tempfile.TemporaryDirectory() as tmp:
         unity_root = Path(tmp) / "unity"
         unity_root.mkdir()
@@ -93,10 +93,13 @@ def test_the_objects_own_entity_gets_the_collider_unity_lists_first():
         processor = IntegratedAssetProcessor(unity_root, Path(tmp) / "out", log_callback=lambda line: None)
         assert processor.process_prefab(prefab)
         emitted = json.loads((Path(tmp) / "out" / "Prefabs" / "Stove.prefab").read_text(encoding="utf-8"))
-        boxes = {entity["Name"]: entity["Components"]["EditorBoxShapeComponent"]["BoxShape"]["Configuration"]
-                 for entity in emitted["Entities"].values() if "EditorBoxShapeComponent" in entity["Components"]}
-        assert boxes["Stove"]["Dimensions"] == [2.0, 2.0, 2.0] and boxes["Stove"]["TranslationOffset"] == [0.0, 0.0, 5.0]
-        assert boxes["Stove_Collider_1"]["Dimensions"] == [1.0, 1.0, 1.0]
+        [stove] = emitted["Entities"].values()
+        boxes = [(key, component) for key, component in stove["Components"].items()
+                 if component.get("$type") == "EditorColliderComponent"]
+        assert [key for key, _ in boxes] == ["EditorColliderComponent_[6502]", "EditorColliderComponent_[6501]"]
+        assert boxes[0][1]["ShapeConfiguration"]["Box"]["Configuration"] == [2.0, 2.0, 2.0]
+        assert boxes[0][1]["ColliderConfiguration"]["Position"] == [0.0, 0.0, 5.0]
+        assert boxes[1][1]["ShapeConfiguration"]["Box"]["Configuration"] == [1.0, 1.0, 1.0]
 
 
 if __name__ == "__main__":

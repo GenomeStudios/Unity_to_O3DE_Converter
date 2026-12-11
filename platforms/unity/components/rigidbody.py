@@ -3,12 +3,13 @@
 RIGIDBODY COMPONENT PROCESSOR  (WEIGHT = 75)
 
 Handles:  Rigidbody
-Emits:    EditorRigidBodyComponent  /  EditorStaticRigidBodyComponent
+Emits:    EditorRigidBodyComponent
 
-Runs before collider processors (weight 100+) so that the rigidbody type
-decision is made before shapes are added.  go.colliders is already fully
-populated from the parse phase when emit() is called, so the static/dynamic
-decision is always correct.
+Runs before the collider processor (weight 100), so that an object's dynamic
+rigid body is on its entity before its colliders are placed: they stay with
+it. An entity that holds colliders and no dynamic body gets its static rigid
+body from the collider processor (`colliders.give_static_body`), wherever
+the colliders went.
 =============================================================================
 """
 
@@ -25,19 +26,13 @@ class RigidbodyComponentProcessor(ComponentProcessor):
       kinematic flag, constraint bitmask).
 
     Emit phase:
-      Dynamic  — go.has_rigidbody is True:
-                 Adds EditorRigidBodyComponent with full configuration,
-                 including axis-swapped constraint lock flags.
-
-      Static   — go.has_rigidbody is False but go.colliders is non-empty:
-                 Adds EditorStaticRigidBodyComponent to the main entity.
-                 Overflow collider child entities get their own
-                 StaticRigidBodyComponent added by the collider processors.
+      go.has_rigidbody is True: adds EditorRigidBodyComponent with full
+      configuration, including axis-swapped constraint lock flags.
     """
 
     WEIGHT  = 75
     HANDLES = ['Rigidbody']
-    EMITS   = ['EditorRigidBodyComponent', 'EditorStaticRigidBodyComponent']
+    EMITS   = ['EditorRigidBodyComponent']
 
     # -------------------------------------------------------------------------
     # PARSE
@@ -69,12 +64,6 @@ class RigidbodyComponentProcessor(ComponentProcessor):
         if go.has_rigidbody:
             self._emit_dynamic(go, entity, ctx)
             ctx.stats["Rigid bodies"] = ctx.stats.get("Rigid bodies", 0) + 1
-        elif any(not collider.get('off') for collider in go.colliders):
-            self._emit_static(entity, ctx)
-            go.component_data['static_body'] = True
-            ctx.stats["Rigid bodies"] = ctx.stats.get("Rigid bodies", 0) + 1
-        else:
-            ctx.log(f"  [Physics] No rigidbody and no colliders — nothing to emit")
         return []
 
     # -------------------------------------------------------------------------
@@ -114,14 +103,4 @@ class RigidbodyComponentProcessor(ComponentProcessor):
         ctx.log(
             f"  [Physics] ✓ EditorRigidBodyComponent — "
             f"mass={config['Mass']}, gravity={config['Gravity Enabled']}"
-        )
-
-    def _emit_static(self, entity: Dict, ctx: ProcessingContext) -> None:
-        entity['Components']['EditorStaticRigidBodyComponent'] = {
-            '$type': 'EditorStaticRigidBodyComponent',
-            'Id': ctx.generate_component_id(),
-        }
-        ctx.log(
-            f"  [Physics] ✓ EditorStaticRigidBodyComponent "
-            f"(has {len(entity.get('Components', {}))} collider(s), no Rigidbody)"
         )

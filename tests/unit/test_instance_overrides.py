@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tests.harness import run_module_tests
-from platforms.unity.components.box_collider import MIN_BOX_SIDE, box_dimensions
+from platforms.unity.components.colliders import MIN_SIZE, primitive_shape
 from platforms.unity.prefab import (
     UnityParseContext, nested_prefabs_first, parse_unity_prefab, root_override_target, targets_root,
 )
@@ -210,15 +210,20 @@ def test_a_prefab_comes_after_the_ones_it_nests_and_the_rest_keep_their_order():
 # THE SIDES OF A BOX COLLIDER
 # =============================================================================
 
+def _sides(size) -> list:
+    """The sides a Unity box of ``m_Size`` gets (O3DE's axes)."""
+    return primitive_shape({"type": "BoxCollider", "size": size}, (1, 1, 1))[2]["Box"]["Configuration"]
+
+
 def test_a_negative_side_is_its_magnitude():
     """The standing whiteboard's legs: m_Size (0.03, 1.39, -0.02)."""
-    assert box_dimensions((0.03, -0.02, 1.39)) == [0.03, 0.02, 1.39]
+    assert _sides((0.03, 1.39, -0.02)) == [0.03, 0.02, 1.39]
 
 
 def test_a_side_of_zero_becomes_the_thinnest_box():
     """A sheet of paper: m_Size (0.21, 0, 0.297)."""
-    assert box_dimensions((0.21, 0.297, 0.0)) == [0.21, 0.297, MIN_BOX_SIDE]
-    assert all(side > 0.0 for side in box_dimensions((0, 0, 0)))
+    assert _sides((0.21, 0.0, 0.297)) == [0.21, 0.297, MIN_SIZE]
+    assert all(side > 0.0 for side in _sides((0, 0, 0)))
 
 
 if __name__ == "__main__":

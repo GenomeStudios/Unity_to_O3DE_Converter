@@ -169,7 +169,7 @@ def test_collider_component_is_attributed_to_its_processor():
         assert owners, "the collider's components must be in the trace"
         assert all(owner for owner in owners.values()), owners
         assert any("Collider" in key or "Shape" in key for key in owners), owners
-        emitted = next(c["emitted"] for c in lid["components"] if "ShapeCollider" in c["key"])
+        emitted = next(c["emitted"] for c in lid["components"] if c["key"].startswith("EditorColliderComponent"))
         assert "ColliderConfiguration" in emitted
 
 

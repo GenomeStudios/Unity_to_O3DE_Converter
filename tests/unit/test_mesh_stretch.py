@@ -4,19 +4,18 @@
 The podiums of the Tirgames pack are modelled half their width and scaled
 (2, 2, 1) on the node's geometry. The mesh import rule holds one scale for
 all axes, so the entity carries the stretch as a non-uniform scale; the
-rule's translation and any box collider on the entity are written against
-it, since the entity's scale stretches them too.
+rule's translation is written against it, since the entity's scale
+stretches it too. A collider is not the model's: it keeps Unity's size.
 """
 
 import json
 import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tests.harness import run_module_tests
-from platforms.unity.components.box_collider import _write_box_shape
+from platforms.unity.components.colliders import object_scale, primitive_shape, without_stretch
 from platforms.unity.types import GameObject, Transform
 from targets.o3de.assetinfo_writer import source_import_scale, source_mesh_stretch, write_fbx_assetinfo
 from targets.o3de.prefab_writer import instance_non_uniform_scale_patches, with_mesh_stretch
@@ -73,21 +72,20 @@ def test_an_object_without_a_stretch_is_left_as_it_is():
     assert with_mesh_stretch(_podium(stretch=None), converted, False) == (converted, False)
 
 
-def test_a_box_on_the_stretched_entity_is_written_smaller_by_the_stretch():
-    """The engine stretches the box with the entity; Unity's box is not stretched."""
-    context = SimpleNamespace(generate_component_id=lambda: 1, collision_config={}, log=lambda line: None)
+def test_a_box_of_a_stretched_model_keeps_unitys_size():
+    """The entity's scale by axis is the model's stretch, not the object's.
+    Above the entity the box is written as Unity has it; on the entity (an
+    object that starts switched off keeps it) smaller by the stretch, which
+    the engine applies to it."""
+    podium = _podium()
+    entity = {"Components": {"EditorNonUniformScaleComponent": {"NonUniformScale": [2.0, 2.0, 1.0]}}}
+    assert object_scale(entity, podium) == [1.0, 1.0, 1.0]
     collider = {"type": "BoxCollider", "center": (1.0, 0.5, 2.0), "size": (4.0, 1.0, 2.0)}
-
-    components = {}
-    _write_box_shape(components, collider, _podium(), context, on_object=True)
-    box = components["EditorBoxShapeComponent"]["BoxShape"]["Configuration"]
-    assert box["Dimensions"] == [2.0, 1.0, 1.0]            # (4, 2, 1) in O3DE axes, over (2, 2, 1)
-    assert box["TranslationOffset"] == [0.5, 1.0, 0.5]     # (1, 2, 0.5) over (2, 2, 1)
-
-    # On an entity of its own the box is not under the stretch.
-    components = {}
-    _write_box_shape(components, collider, _podium(), context, on_object=False)
-    assert components["EditorBoxShapeComponent"]["BoxShape"]["Configuration"]["Dimensions"] == [4.0, 2.0, 1.0]
+    centre, _, shape = primitive_shape(collider, object_scale(entity, podium))
+    assert shape["Box"]["Configuration"] == [4.0, 2.0, 1.0] and centre == [1.0, 2.0, 0.5]
+    centre, shape = without_stretch(centre, shape, podium.component_data["mesh_stretch"])
+    assert shape["Box"]["Configuration"] == [2.0, 1.0, 1.0]      # (4, 2, 1) in O3DE axes, over (2, 2, 1)
+    assert centre == [0.5, 1.0, 0.5]                             # (1, 2, 0.5) over (2, 2, 1)
 
 
 def test_a_scale_handed_to_a_stretched_root_keeps_the_stretch():
